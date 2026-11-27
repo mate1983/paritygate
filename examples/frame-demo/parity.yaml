@@ -1,0 +1,13 @@
+version: 1
+units:
+  - id: demo-frame-json
+    title: frame bytes -> JSON projection
+    cases: cases/projection.jsonl
+  - id: demo-frame-raw
+    title: raw frame bytes
+    deps: [demo-frame-json]
+    cases: cases/raw.jsonl
+  - id: demo-frame-mismatch
+    title: intentionally wrong frame output
+    deps: [demo-frame-raw]
+    cases: cases/mismatch.jsonl

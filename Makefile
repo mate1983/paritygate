@@ -1,7 +1,8 @@
 BIN := bin/parity
 DEMO := examples/exec-demo
+FRAME_DEMO := examples/frame-demo
 
-.PHONY: build test vet fmt check demo demo-fail
+.PHONY: build test vet fmt check demo demo-fail demo-frame
 
 build:
 	go build -trimpath -o $(BIN) ./cmd/parity
@@ -23,3 +24,6 @@ demo: build
 
 demo-fail: build
 	-./$(BIN) gate --root $(DEMO) --unit demo-mismatch
+
+demo-frame: build
+	./$(BIN) gate --root $(FRAME_DEMO) --unit demo-frame-json

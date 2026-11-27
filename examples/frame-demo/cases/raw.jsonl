@@ -1,0 +1,1 @@
+{"id":"echo","compare":"frame","stdin_hex":"a1b2","baseline":{"argv":["sh","-c","cat"]},"candidate":{"argv":["sh","-c","cat"]}}

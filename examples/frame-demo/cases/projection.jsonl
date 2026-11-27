@@ -1,0 +1,1 @@
+{"id":"three-bytes","compare":"json","stdin_hex":"01 02 03","baseline":{"argv":["sh","legacy.sh"]},"candidate":{"argv":["sh","candidate.sh"]}}

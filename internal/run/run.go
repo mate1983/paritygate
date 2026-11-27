@@ -28,7 +28,7 @@ type Result struct {
 // Execute runs side with root as the working directory base. A non-zero exit
 // status is data, not an error; Err is reserved for setup failures and
 // timeouts.
-func Execute(root string, side casefile.Side, stdin string, timeout time.Duration) Result {
+func Execute(root string, side casefile.Side, stdin []byte, timeout time.Duration) Result {
 	ctx := context.Background()
 	var cancel context.CancelFunc
 	if timeout > 0 {
@@ -49,8 +49,8 @@ func Execute(root string, side casefile.Side, stdin string, timeout time.Duratio
 		cmd.Dir = filepath.Join(root, side.Dir)
 	}
 	cmd.Env = append(os.Environ(), side.Env...)
-	if stdin != "" {
-		cmd.Stdin = strings.NewReader(stdin)
+	if len(stdin) > 0 {
+		cmd.Stdin = bytes.NewReader(stdin)
 	}
 
 	var stdout, stderr bytes.Buffer

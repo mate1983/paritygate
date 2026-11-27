@@ -34,6 +34,14 @@ func Run(root string, m *manifest.Manifest, configPath string, out, errw io.Writ
 		}
 		bad := 0
 		for _, c := range cases {
+			if c.Mode() == casefile.ModeHTTP {
+				// URLs were validated while loading the case file.
+				continue
+			}
+			if _, err := c.StdinBytes(root); err != nil {
+				fail("unit %s case %s: %v", u.ID, c.ID, err)
+				bad++
+			}
 			for sideName, side := range map[string]casefile.Side{"baseline": c.Baseline, "candidate": c.Candidate} {
 				if err := checkCommand(root, side, c); err != nil {
 					fail("unit %s case %s %s: %v", u.ID, c.ID, sideName, err)

@@ -3,18 +3,17 @@
 package gate
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/mate1983/paritygate/internal/casefile"
 	"github.com/mate1983/paritygate/internal/compare"
+	"github.com/mate1983/paritygate/internal/evidence"
+	"github.com/mate1983/paritygate/internal/fetch"
 	"github.com/mate1983/paritygate/internal/manifest"
+	"github.com/mate1983/paritygate/internal/record"
 	"github.com/mate1983/paritygate/internal/run"
 )
 
@@ -29,6 +28,12 @@ const (
 type Options struct {
 	RefreshEvidence bool
 	WriteReport     bool
+	// Offline compares the candidate against captured baselines instead of
+	// executing the baseline side.
+	Offline bool
+	// NoEvidenceWrite keeps the run free of project writes. The MCP server
+	// uses it so tools never mutate the workspace.
+	NoEvidenceWrite bool
 }
 
 // CaseResult is the outcome of one case.
@@ -137,12 +142,12 @@ func runUnit(root string, u manifest.Unit, opts Options) UnitResult {
 		return res
 	}
 
-	current, err := fingerprintInputs(root, cases)
+	current, err := evidence.Fingerprints(root, cases)
 	if err != nil {
 		res.Cases = []CaseResult{{Case: casefile.Case{ID: "<inputs>"}, Err: err}}
 		return res
 	}
-	stored, err := loadFingerprints(root)
+	stored, err := evidence.Load(root, u.ID)
 	if err != nil {
 		res.Cases = []CaseResult{{Case: casefile.Case{ID: "<evidence>"}, Err: err}}
 		return res
@@ -150,104 +155,127 @@ func runUnit(root string, u manifest.Unit, opts Options) UnitResult {
 
 	stale := map[string]string{}
 	if !opts.RefreshEvidence {
-		for key, hash := range current {
-			if old, ok := stored[key]; ok && old != hash {
-				caseID, input, _ := strings.Cut(key, "|")
-				if _, seen := stale[caseID]; !seen {
-					stale[caseID] = "input " + input + " changed"
-				}
-			}
+		for caseID, input := range evidence.Stale(stored, current) {
+			stale[caseID] = "input " + input + " changed"
+		}
+	}
+
+	var captured *record.Capture
+	if opts.Offline {
+		captured, err = record.Load(root, u.ID)
+		if err != nil {
+			res.Cases = []CaseResult{{Case: casefile.Case{ID: "<capture>"}, Err: fmt.Errorf("offline: %w (run parity capture)", err)}}
+			return res
 		}
 	}
 
 	for _, c := range cases {
 		if detail, ok := stale[c.ID]; ok {
-			res.Cases = append(res.Cases, CaseResult{Case: c, Err: fmt.Errorf("stale evidence: %s (rerun with --refresh-evidence)", detail)})
+			res.Cases = append(res.Cases, CaseResult{Case: c, Err: fmt.Errorf("stale evidence: %s (rerun with --refresh-evidence or parity capture)", detail)})
 			continue
 		}
-		res.Cases = append(res.Cases, runCase(root, c))
+		res.Cases = append(res.Cases, runCase(root, c, captured, opts.Offline))
 	}
 
 	// Keep blocking on stale evidence until the user explicitly refreshes it.
-	if len(current) > 0 && (len(stale) == 0 || opts.RefreshEvidence) {
-		if err := saveFingerprints(root, current); err != nil {
+	if len(current) > 0 && !opts.NoEvidenceWrite && (len(stale) == 0 || opts.RefreshEvidence) {
+		if err := evidence.Save(root, u.ID, current); err != nil {
 			res.Cases = append(res.Cases, CaseResult{Case: casefile.Case{ID: "<evidence>"}, Err: err})
 		}
 	}
 	return res
 }
 
-func runCase(root string, c casefile.Case) CaseResult {
+func runCase(root string, c casefile.Case, captured *record.Capture, offline bool) CaseResult {
+	if c.Mode() == casefile.ModeHTTP {
+		return runHTTPCase(root, c, captured, offline)
+	}
+
+	stdin, err := c.StdinBytes(root)
+	if err != nil {
+		return CaseResult{Case: c, Err: err}
+	}
 	timeout := run.Timeout(c)
-	baseline := run.Execute(root, c.Baseline, c.Stdin, timeout)
-	candidate := run.Execute(root, c.Candidate, c.Stdin, timeout)
+
+	var baseline run.Result
+	if offline {
+		cc, err := capturedCase(captured, c)
+		if err != nil {
+			return CaseResult{Case: c, Err: err}
+		}
+		baseline, err = cc.ExecResult()
+		if err != nil {
+			return CaseResult{Case: c, Err: fmt.Errorf("captured baseline: %w", err)}
+		}
+	} else {
+		baseline = run.Execute(root, c.Baseline, stdin, timeout)
+	}
 	if baseline.Err != nil {
 		return CaseResult{Case: c, Err: fmt.Errorf("baseline: %w", baseline.Err)}
 	}
+
+	candidate := run.Execute(root, c.Candidate, stdin, timeout)
 	if candidate.Err != nil {
 		return CaseResult{Case: c, Err: fmt.Errorf("candidate: %w", candidate.Err)}
 	}
 
 	var out compare.Outcome
-	if c.Mode() == "json" {
-		out = compare.JSON(baseline, candidate)
-	} else {
+	switch c.Mode() {
+	case casefile.ModeJSON:
+		out = compare.JSONWith(baseline, candidate, jsonOptions(c))
+	case casefile.ModeFrame:
+		out = compare.Frame(baseline, candidate)
+	default:
 		out = compare.Exec(baseline, candidate)
 	}
 	return CaseResult{Case: c, Diffs: out.Diffs}
 }
 
-func fingerprintInputs(root string, cases []casefile.Case) (map[string]string, error) {
-	out := map[string]string{}
-	for _, c := range cases {
-		for _, input := range c.Inputs {
-			path := input
-			if !filepath.IsAbs(path) {
-				path = filepath.Join(root, input)
-			}
-			data, err := os.ReadFile(path)
-			if err != nil {
-				return nil, fmt.Errorf("case %q input %s: %w", c.ID, input, err)
-			}
-			sum := sha256.Sum256(data)
-			out[c.ID+"|"+input] = hex.EncodeToString(sum[:])
+func runHTTPCase(root string, c casefile.Case, captured *record.Capture, offline bool) CaseResult {
+	timeout := run.Timeout(c)
+
+	var baseline fetch.Response
+	if offline {
+		cc, err := capturedCase(captured, c)
+		if err != nil {
+			return CaseResult{Case: c, Err: err}
 		}
+		baseline, err = cc.HTTPResult()
+		if err != nil {
+			return CaseResult{Case: c, Err: fmt.Errorf("captured baseline: %w", err)}
+		}
+	} else {
+		baseline = fetch.Do(*c.Baseline.HTTP, timeout)
 	}
-	return out, nil
+	if baseline.Err != nil {
+		return CaseResult{Case: c, Err: fmt.Errorf("baseline: %w", baseline.Err)}
+	}
+
+	candidate := fetch.Do(*c.Candidate.HTTP, timeout)
+	if candidate.Err != nil {
+		return CaseResult{Case: c, Err: fmt.Errorf("candidate: %w", candidate.Err)}
+	}
+
+	out := compare.HTTP(baseline, candidate, compare.HTTPOptions{
+		CompareHeaders: c.CompareHeaders,
+		JSONOptions:    jsonOptions(c),
+	})
+	return CaseResult{Case: c, Diffs: out.Diffs}
 }
 
-func evidencePath(root string) string {
-	return filepath.Join(root, ".parity", "fingerprints.json")
+func capturedCase(captured *record.Capture, c casefile.Case) (record.CaseCapture, error) {
+	if captured == nil {
+		return record.CaseCapture{}, fmt.Errorf("offline: no capture loaded")
+	}
+	cc, ok := captured.Cases[c.ID]
+	if !ok {
+		return record.CaseCapture{}, fmt.Errorf("offline: case %q is not captured (run parity capture)", c.ID)
+	}
+	return cc, nil
 }
 
-func loadFingerprints(root string) (map[string]string, error) {
-	data, err := os.ReadFile(evidencePath(root))
-	if os.IsNotExist(err) {
-		return map[string]string{}, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("read evidence: %w", err)
-	}
-	var stored map[string]string
-	if err := json.Unmarshal(data, &stored); err != nil {
-		return nil, fmt.Errorf("parse evidence: %w", err)
-	}
-	return stored, nil
-}
-
-func saveFingerprints(root string, current map[string]string) error {
-	path := evidencePath(root)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return fmt.Errorf("create evidence dir: %w", err)
-	}
-	data, err := json.MarshalIndent(current, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
-		return fmt.Errorf("write evidence: %w", err)
-	}
-	return nil
+func jsonOptions(c casefile.Case) compare.JSONOptions {
+	return compare.JSONOptions{IgnorePaths: c.IgnorePaths, SortArrays: c.SortArrays}
 }
 
 // Print writes a human readable summary.

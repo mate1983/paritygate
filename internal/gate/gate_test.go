@@ -1,10 +1,15 @@
 package gate
 
 import (
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/mate1983/paritygate/internal/capture"
 	"github.com/mate1983/paritygate/internal/manifest"
 )
 
@@ -121,5 +126,168 @@ func TestExamples(t *testing.T) {
 		if got := Run(root, selected, Options{}).Exit; got != tc.want {
 			t.Fatalf("unit %s: exit = %d, want %d", tc.unit, got, tc.want)
 		}
+	}
+}
+
+func TestFrameExample(t *testing.T) {
+	root := filepath.Join("..", "..", "examples", "frame-demo")
+	m, _, err := manifest.Load(root, "parity.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		unit string
+		want int
+	}{
+		{"demo-frame-json", ExitPass},
+		{"demo-frame-raw", ExitPass},
+		{"demo-frame-mismatch", ExitMismatch},
+	}
+	for _, tc := range tests {
+		selected, err := m.Select([]string{tc.unit})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := Run(root, selected, Options{}).Exit; got != tc.want {
+			t.Fatalf("unit %s: exit = %d, want %d", tc.unit, got, tc.want)
+		}
+	}
+}
+
+func TestFrameStdin(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "parity.yaml"), `version: 1
+units:
+  - id: pass
+    cases: cases/pass.jsonl
+  - id: diff
+    cases: cases/diff.jsonl
+`)
+	writeFile(t, filepath.Join(dir, "cases/pass.jsonl"),
+		`{"id":"echo","compare":"frame","stdin_hex":"01 02 03","baseline":{"argv":["sh","-c","cat"]},"candidate":{"argv":["sh","-c","cat"]}}`)
+	writeFile(t, filepath.Join(dir, "cases/diff.jsonl"),
+		`{"id":"extra","compare":"frame","stdin_hex":"0102","baseline":{"argv":["sh","-c","cat"]},"candidate":{"argv":["sh","-c","cat; printf x"]}}`)
+
+	m, _, err := manifest.Load(dir, "parity.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, err := m.Select(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := Run(dir, selected, Options{})
+	if got.Exit != ExitMismatch {
+		t.Fatalf("exit = %d, want mismatch", got.Exit)
+	}
+	if got.Units[0].Status() != "PASS" || got.Units[1].Status() != "DIFF" {
+		t.Fatalf("units = %s/%s, want PASS/DIFF", got.Units[0].Status(), got.Units[1].Status())
+	}
+	if len(got.Units[1].Cases[0].Diffs) != 1 || got.Units[1].Cases[0].Diffs[0].Kind != "frame" {
+		t.Fatalf("diffs = %+v", got.Units[1].Cases[0].Diffs)
+	}
+}
+
+func TestHTTPUnit(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "parity.yaml"), `version: 1
+units:
+  - id: api
+    cases: cases/api.jsonl
+`)
+
+	baseline := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"temp":25,"serverTime":"baseline","rows":[{"id":"b"},{"id":"a"}]}`)
+	}))
+	defer baseline.Close()
+
+	candidateOK := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"rows":[{"id":"a"},{"id":"b"}],"serverTime":"candidate","temp":25.0}`)
+	}))
+	defer candidateOK.Close()
+
+	caseLine := func(candidateURL string) string {
+		return fmt.Sprintf(`{"id":"report","compare":"http","baseline":{"http":{"url":%q}},"candidate":{"http":{"url":%q}},"ignore_paths":["$.serverTime"],"sort_arrays":true,"compare_headers":["content-type"]}`,
+			baseline.URL, candidateURL)
+	}
+	writeFile(t, filepath.Join(dir, "cases/api.jsonl"), caseLine(candidateOK.URL))
+
+	m, _, err := manifest.Load(dir, "parity.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, err := m.Select(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := Run(dir, selected, Options{}).Exit; got != ExitPass {
+		t.Fatalf("exit = %d, want pass", got)
+	}
+
+	candidateBad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"temp":26,"serverTime":"candidate","rows":[{"id":"a"},{"id":"b"}]}`)
+	}))
+	defer candidateBad.Close()
+	writeFile(t, filepath.Join(dir, "cases/api.jsonl"), caseLine(candidateBad.URL))
+
+	sum := Run(dir, selected, Options{})
+	if sum.Exit != ExitMismatch {
+		t.Fatalf("exit = %d, want mismatch", sum.Exit)
+	}
+	diffs := sum.Units[0].Cases[0].Diffs
+	if len(diffs) != 1 || diffs[0].Path != "$.temp" {
+		t.Fatalf("diffs = %+v, want $.temp", diffs)
+	}
+}
+
+func TestCaptureOfflineReplay(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "parity.yaml"), `version: 1
+units:
+  - id: one
+    cases: cases/one.jsonl
+`)
+	casesPath := filepath.Join(dir, "cases/one.jsonl")
+	writeFile(t, casesPath,
+		`{"id":"c","baseline":{"argv":["sh","-c","touch baseline-ran; printf ok"]},"candidate":{"argv":["sh","-c","printf ok"]}}`)
+
+	m, _, err := manifest.Load(dir, "parity.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, err := m.Select(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := Run(dir, selected, Options{Offline: true}).Exit; got != ExitBroken {
+		t.Fatalf("offline without capture = %d, want broken", got)
+	}
+
+	if sum := capture.Run(dir, selected); sum.Exit != 0 {
+		t.Fatalf("capture exit = %d", sum.Exit)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".parity", "captured", "one.json")); err != nil {
+		t.Fatalf("capture file: %v", err)
+	}
+
+	marker := filepath.Join(dir, "baseline-ran")
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	if got := Run(dir, selected, Options{Offline: true}).Exit; got != ExitPass {
+		t.Fatalf("offline replay = %d, want pass", got)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("baseline ran during offline gate: err = %v", err)
+	}
+
+	writeFile(t, casesPath,
+		`{"id":"c","baseline":{"argv":["/nonexistent/legacy"]},"candidate":{"argv":["sh","-c","printf no"]}}`)
+	if got := Run(dir, selected, Options{Offline: true}).Exit; got != ExitMismatch {
+		t.Fatalf("offline with changed candidate = %d, want mismatch", got)
 	}
 }

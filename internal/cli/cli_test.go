@@ -56,3 +56,35 @@ func TestUnitsOrder(t *testing.T) {
 		t.Fatalf("units output = %q", out)
 	}
 }
+
+func TestCaptureThenOfflineGate(t *testing.T) {
+	dir := t.TempDir()
+	write := func(rel, body string) {
+		t.Helper()
+		path := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("parity.yaml", `version: 1
+units:
+  - id: one
+    cases: cases/one.jsonl
+`)
+	write("cases/one.jsonl",
+		`{"id":"c","baseline":{"argv":["sh","-c","printf ok"]},"candidate":{"argv":["sh","-c","printf ok"]}}`)
+
+	if code, _, _ := run("gate", "--root", dir, "--offline"); code != 2 {
+		t.Fatalf("offline before capture = %d, want 2", code)
+	}
+	if code, out, errOut := run("capture", "--root", dir); code != 0 {
+		t.Fatalf("capture = %d\nout: %s\nerr: %s", code, out, errOut)
+	}
+	code, out, errOut := run("gate", "--root", dir, "--offline")
+	if code != 0 {
+		t.Fatalf("offline gate = %d\nout: %s\nerr: %s", code, out, errOut)
+	}
+}

@@ -2,29 +2,36 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 
+	"github.com/mate1983/paritygate/internal/capture"
 	"github.com/mate1983/paritygate/internal/doctor"
 	"github.com/mate1983/paritygate/internal/gate"
 	"github.com/mate1983/paritygate/internal/manifest"
+	"github.com/mate1983/paritygate/internal/mcp"
 	"github.com/mate1983/paritygate/internal/scaffold"
+	"github.com/mate1983/paritygate/internal/version"
 )
 
 // Version is the tool version.
-const Version = "0.1.0"
+const Version = version.Number
 
 const usage = `paritygate proves that a port behaves like the original, one unit at a time.
 
 Usage:
-  parity init   [--root DIR] [--force]
-  parity units  [--root DIR] [--config FILE] [--json]
-  parity gate   [--root DIR] [--config FILE] [--unit ID ...] [--report] [--refresh-evidence]
-  parity doctor [--root DIR] [--config FILE]
+  parity init    [--root DIR] [--force]
+  parity units   [--root DIR] [--config FILE] [--json]
+  parity capture [--root DIR] [--config FILE] [--unit ID ...]
+  parity gate    [--root DIR] [--config FILE] [--unit ID ...] [--report] [--refresh-evidence] [--offline]
+  parity doctor  [--root DIR] [--config FILE]
+  parity mcp     [--root DIR] [--config FILE]
   parity version
   parity help
 
@@ -45,10 +52,14 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return cmdInit(args[1:], stdout, stderr)
 	case "units":
 		return cmdUnits(args[1:], stdout, stderr)
+	case "capture":
+		return cmdCapture(args[1:], stdout, stderr)
 	case "gate":
 		return cmdGate(args[1:], stdout, stderr)
 	case "doctor":
 		return cmdDoctor(args[1:], stdout, stderr)
+	case "mcp":
+		return cmdMCP(args[1:], stdout, stderr)
 	case "version", "--version":
 		fmt.Fprintf(stdout, "parity %s\n", Version)
 		return gate.ExitPass
@@ -142,6 +153,34 @@ func cmdUnits(args []string, stdout, stderr io.Writer) int {
 	return gate.ExitPass
 }
 
+func cmdCapture(args []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("capture", stderr)
+	root := fs.String("root", ".", "project root")
+	config := fs.String("config", "parity.yaml", "manifest path")
+	var units stringList
+	fs.Var(&units, "unit", "unit id to capture (repeatable; default: all)")
+	if code, ok := parse(fs, args, stdout); !ok {
+		return code
+	}
+	m, _, err := manifest.Load(*root, *config)
+	if err != nil {
+		fmt.Fprintf(stderr, "parity: %v\n", err)
+		return gate.ExitBroken
+	}
+	selected, err := m.Select(units)
+	if err != nil {
+		fmt.Fprintf(stderr, "parity: %v\n", err)
+		return gate.ExitBroken
+	}
+	if len(selected) == 0 {
+		fmt.Fprintln(stdout, "no units to capture")
+		return gate.ExitPass
+	}
+	sum := capture.Run(*root, selected)
+	capture.Print(stdout, sum)
+	return sum.Exit
+}
+
 func cmdGate(args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("gate", stderr)
 	root := fs.String("root", ".", "project root")
@@ -150,6 +189,7 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 	fs.Var(&units, "unit", "unit id to gate (repeatable; default: all)")
 	report := fs.Bool("report", false, "write parity-report.md and mismatches.jsonl")
 	refresh := fs.Bool("refresh-evidence", false, "accept changed input fingerprints")
+	offline := fs.Bool("offline", false, "compare against captured baselines instead of running them")
 	if code, ok := parse(fs, args, stdout); !ok {
 		return code
 	}
@@ -170,6 +210,7 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 	sum := gate.Run(*root, selected, gate.Options{
 		RefreshEvidence: *refresh,
 		WriteReport:     *report,
+		Offline:         *offline,
 	})
 	gate.Print(stdout, sum)
 	return sum.Exit
@@ -188,4 +229,22 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 		return gate.ExitBroken
 	}
 	return doctor.Run(*root, m, path, stdout, stderr)
+}
+
+func cmdMCP(args []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("mcp", stderr)
+	root := fs.String("root", ".", "project root")
+	config := fs.String("config", "parity.yaml", "manifest path")
+	if code, ok := parse(fs, args, stdout); !ok {
+		return code
+	}
+	if _, _, err := manifest.Load(*root, *config); err != nil {
+		fmt.Fprintf(stderr, "parity: %v\n", err)
+		return gate.ExitBroken
+	}
+	if err := mcp.Serve(context.Background(), *root, *config, os.Stdin, stdout); err != nil {
+		fmt.Fprintf(stderr, "parity: mcp: %v\n", err)
+		return gate.ExitBroken
+	}
+	return gate.ExitPass
 }
