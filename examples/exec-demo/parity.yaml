@@ -1,0 +1,16 @@
+version: 1
+
+units:
+  - id: demo-echo
+    title: passing demo (exit 0)
+    cases: cases/echo.jsonl
+
+  - id: demo-json
+    title: JSON comparator compares numbers by value
+    deps: [demo-echo]
+    cases: cases/json.jsonl
+
+  - id: demo-mismatch
+    title: failing demo on purpose (exit 1)
+    deps: [demo-echo]
+    cases: cases/mismatch.jsonl

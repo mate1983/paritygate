@@ -1,0 +1,1 @@
+{"id": "same-numbers", "compare": "json", "baseline": {"argv": ["sh", "-c", "printf '{\"n\":1,\"items\":[1,2]}'"]}, "candidate": {"argv": ["sh", "-c", "printf '{\"n\":1.0,\"items\":[1,2]}'"]}}

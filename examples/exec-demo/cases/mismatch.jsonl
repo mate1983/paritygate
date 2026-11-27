@@ -1,0 +1,1 @@
+{"id": "punctuation", "baseline": {"argv": ["sh", "legacy.sh", "world"]}, "candidate": {"argv": ["sh", "candidate-bug.sh", "world"]}}

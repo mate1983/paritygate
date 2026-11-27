@@ -1,0 +1,2 @@
+{"id": "ascii", "baseline": {"argv": ["sh", "legacy.sh", "world"]}, "candidate": {"argv": ["sh", "candidate.sh", "world"]}}
+{"id": "unicode", "baseline": {"argv": ["sh", "legacy.sh", "世界"]}, "candidate": {"argv": ["sh", "candidate.sh", "世界"]}}

@@ -1,0 +1,6 @@
+.parity/
+bin/
+parity-report.md
+mismatches.jsonl
+*.test
+.DS_Store
