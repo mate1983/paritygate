@@ -3,11 +3,9 @@
 package gate
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -15,9 +13,11 @@ import (
 	"github.com/mate1983/paritygate/internal/compare"
 	"github.com/mate1983/paritygate/internal/evidence"
 	"github.com/mate1983/paritygate/internal/fetch"
+	"github.com/mate1983/paritygate/internal/javaadapter"
 	"github.com/mate1983/paritygate/internal/manifest"
 	"github.com/mate1983/paritygate/internal/record"
 	"github.com/mate1983/paritygate/internal/run"
+	"github.com/mate1983/paritygate/internal/runtimecheck"
 )
 
 // Exit codes shared by every command that gates work.
@@ -31,11 +31,16 @@ const (
 type Options struct {
 	// Full rejects excluded units as well as pending, blocked and missing cases.
 	Full bool
-	// VerifyRuntime checks declared runtime probes before and after execution.
-	VerifyRuntime   func() error
-	RuntimeDigest   string
-	RefreshEvidence bool
-	WriteReport     bool
+	// VerifyRuntime checks declared runtime identities before and after execution.
+	VerifyRuntime func() error
+	RuntimeDigest string
+	// ProcessBindings binds exact process commands to clean environments.
+	ProcessBindings []runtimecheck.Binding
+	// ValidatedCaseDigests binds execution to the exact case bytes checked
+	// against the runtime contract. Nil denotes an unbound run.
+	ValidatedCaseDigests map[string]string
+	RefreshEvidence      bool
+	WriteReport          bool
 	// RequireProvenance requires explicit source and target repositories,
 	// revisions and paths. Declarations still need independent verification.
 	RequireProvenance bool
@@ -131,6 +136,21 @@ func (s Summary) Totals() (cases, matched, unitsPassed int) {
 	return cases, matched, unitsPassed
 }
 
+// UnitCounts separates aggregate rollups from behavior units with cases.
+func (s Summary) UnitCounts() (behaviorUnits, aggregatePassed, aggregateUnits int) {
+	for _, u := range s.Units {
+		if u.Unit.Kind == "aggregate" {
+			aggregateUnits++
+			if u.Status() == "AGGREGATE_PASS" {
+				aggregatePassed++
+			}
+		} else {
+			behaviorUnits++
+		}
+	}
+	return
+}
+
 // Run gates units in the given order.
 func Run(root string, units []manifest.Unit, opts Options) Summary {
 	sum := Summary{StartedAt: time.Now().UTC(), CompareMode: "live", RuntimeStatus: "NOT_CHECKED", RuntimeDigest: opts.RuntimeDigest}
@@ -182,7 +202,7 @@ func Run(root string, units []manifest.Unit, opts Options) Summary {
 		}
 		var blocked []string
 		for _, dep := range u.Deps {
-			if status[dep] != "PASS" {
+			if status[dep] != "PASS" && status[dep] != "AGGREGATE_PASS" {
 				blocked = append(blocked, dep)
 			}
 		}
@@ -204,6 +224,8 @@ func Run(root string, units []manifest.Unit, opts Options) Summary {
 		switch u.Status() {
 		case "PASS":
 			executed = true
+		case "AGGREGATE_PASS":
+			// The dependencies ran; the aggregate does not count as a case.
 		case "DIFF":
 			executed, mismatch = true, true
 		case "ERROR", "BLOCKED", "NOT_RUN", "PENDING_SCOPE":
@@ -273,31 +295,28 @@ func Run(root string, units []manifest.Unit, opts Options) Summary {
 
 func runUnit(root string, u manifest.Unit, opts Options) UnitResult {
 	res := UnitResult{Unit: u}
+	if u.Kind == "aggregate" {
+		if len(u.Deps) == 0 || u.Cases != "" || opts.CaseUnit == u.ID {
+			res.Cases = []CaseResult{{Case: casefile.Case{ID: "<aggregate>"}, Err: fmt.Errorf("aggregate needs dependencies and cannot select cases")}}
+			return res
+		}
+		if opts.RequireProvenance {
+			if err := validateProvenance(u); err != nil {
+				res.Cases = []CaseResult{{Case: casefile.Case{ID: "<provenance>"}, Err: err}}
+				return res
+			}
+		}
+		res.State = "AGGREGATE_PASS"
+		return res
+	}
 	if u.Cases == "" {
 		res.State = "NOT_RUN"
 		return res
 	}
 	if opts.RequireProvenance {
-		for _, group := range []struct {
-			name string
-			refs []manifest.Reference
-		}{{"source", u.Sources}, {"target", u.Targets}} {
-			if len(group.refs) == 0 {
-				res.Cases = []CaseResult{{Case: casefile.Case{ID: "<provenance>"}, Err: fmt.Errorf("%s provenance is required", group.name)}}
-				return res
-			}
-			for _, ref := range group.refs {
-				if strings.TrimSpace(ref.Repository) == "" || strings.TrimSpace(ref.Revision) == "" || len(ref.Paths) == 0 {
-					res.Cases = []CaseResult{{Case: casefile.Case{ID: "<provenance>"}, Err: fmt.Errorf("each %s needs a repository, revision and path", group.name)}}
-					return res
-				}
-				for _, path := range ref.Paths {
-					if strings.TrimSpace(path) == "" {
-						res.Cases = []CaseResult{{Case: casefile.Case{ID: "<provenance>"}, Err: fmt.Errorf("%s paths must not be empty", group.name)}}
-						return res
-					}
-				}
-			}
+		if err := validateProvenance(u); err != nil {
+			res.Cases = []CaseResult{{Case: casefile.Case{ID: "<provenance>"}, Err: err}}
+			return res
 		}
 	}
 	if opts.Offline && opts.RefreshEvidence {
@@ -305,19 +324,17 @@ func runUnit(root string, u manifest.Unit, opts Options) UnitResult {
 		return res
 	}
 
-	casePath := u.Cases
-	if !filepath.IsAbs(casePath) {
-		casePath = filepath.Join(root, casePath)
-	}
-	caseBytes, err := os.ReadFile(casePath)
+	cases, caseDigest, err := casefile.LoadWithDigest(root, u.Cases)
 	if err != nil {
 		res.Cases = []CaseResult{{Case: casefile.Case{ID: "<cases>"}, Err: err}}
 		return res
 	}
-	cases, err := casefile.Load(root, u.Cases)
-	if err != nil {
-		res.Cases = []CaseResult{{Case: casefile.Case{ID: "<cases>"}, Err: err}}
-		return res
+	if opts.ValidatedCaseDigests != nil {
+		want, ok := opts.ValidatedCaseDigests[u.ID]
+		if !ok || caseDigest != want {
+			res.Cases = []CaseResult{{Case: casefile.Case{ID: "<cases>"}, Err: fmt.Errorf("case definitions changed after runtime validation")}}
+			return res
+		}
 	}
 	if opts.Full {
 		for _, c := range cases {
@@ -407,15 +424,15 @@ func runUnit(root string, u manifest.Unit, opts Options) UnitResult {
 			res.Cases = append(res.Cases, CaseResult{Case: c, Err: fmt.Errorf("stale evidence: %s; rerun the live baseline or capture it again", detail)})
 			continue
 		}
-		res.Cases = append(res.Cases, runCase(root, c, captured, opts.Offline))
+		res.Cases = append(res.Cases, runCase(root, c, captured, opts.Offline, opts.ProcessBindings))
 	}
 
 	// A passing comparison cannot be attached to inputs or case definitions
 	// that changed while the two sides were running.
-	afterCases, readErr := os.ReadFile(casePath)
+	_, afterCaseDigest, readErr := casefile.LoadWithDigest(root, u.Cases)
 	afterBaseline, baseErr := evidence.Fingerprints(root, u, cases)
 	afterCandidate, candidateErr := evidence.CandidateFingerprints(root, cases)
-	if readErr != nil || !bytes.Equal(caseBytes, afterCases) || baseErr != nil || candidateErr != nil || len(evidence.StaleCapture(current, afterBaseline)) != 0 || len(evidence.StaleCapture(candidateInputs, afterCandidate)) != 0 {
+	if readErr != nil || caseDigest != afterCaseDigest || baseErr != nil || candidateErr != nil || len(evidence.StaleCapture(current, afterBaseline)) != 0 || len(evidence.StaleCapture(candidateInputs, afterCandidate)) != 0 {
 		res.Cases = append(res.Cases, CaseResult{Case: casefile.Case{ID: "<inputs>"}, Err: fmt.Errorf("case definitions or declared inputs changed during the run")})
 		return res
 	}
@@ -429,7 +446,38 @@ func runUnit(root string, u manifest.Unit, opts Options) UnitResult {
 	return res
 }
 
-func runCase(root string, c casefile.Case, captured *record.Capture, offline bool) CaseResult {
+func validateProvenance(u manifest.Unit) error {
+	for _, group := range []struct {
+		name string
+		refs []manifest.Reference
+	}{{"source", u.Sources}, {"target", u.Targets}} {
+		if len(group.refs) == 0 {
+			return fmt.Errorf("%s provenance is required", group.name)
+		}
+		for _, ref := range group.refs {
+			if strings.TrimSpace(ref.Repository) == "" || strings.TrimSpace(ref.Revision) == "" || len(ref.Paths) == 0 {
+				return fmt.Errorf("each %s needs a repository, revision and path", group.name)
+			}
+			for _, path := range ref.Paths {
+				if strings.TrimSpace(path) == "" {
+					return fmt.Errorf("%s paths must not be empty", group.name)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func runCase(root string, c casefile.Case, captured *record.Capture, offline bool, bindings []runtimecheck.Binding) CaseResult {
+	var baselineEnv, candidateEnv []string
+	if bindings != nil {
+		var baselineOK, candidateOK bool
+		baselineEnv, baselineOK = runtimecheck.MatchBinding(bindings, "baseline", c.Baseline.Argv)
+		candidateEnv, candidateOK = runtimecheck.MatchBinding(bindings, "candidate", c.Candidate.Argv)
+		if offline || !baselineOK || !candidateOK {
+			return CaseResult{Case: c, Err: fmt.Errorf("case commands do not match the process contract")}
+		}
+	}
 	if c.Mode() == casefile.ModeHTTP {
 		return runHTTPCase(root, c, captured, offline)
 	}
@@ -451,7 +499,11 @@ func runCase(root string, c casefile.Case, captured *record.Capture, offline boo
 			return CaseResult{Case: c, Err: fmt.Errorf("captured baseline: %w", err)}
 		}
 	} else {
-		baseline = run.Execute(root, c.Baseline, stdin, timeout)
+		if bindings != nil {
+			baseline = run.ExecuteIsolated(root, c.Baseline, stdin, timeout, baselineEnv)
+		} else {
+			baseline = run.Execute(root, c.Baseline, stdin, timeout)
+		}
 	}
 	if baseline.Err != nil {
 		return CaseResult{Case: c, Err: fmt.Errorf("baseline: %w", baseline.Err)}
@@ -459,13 +511,24 @@ func runCase(root string, c casefile.Case, captured *record.Capture, offline boo
 	if c.RequireExitZero && baseline.ExitCode != 0 {
 		return CaseResult{Case: c, Err: fmt.Errorf("baseline command exited %d", baseline.ExitCode)}
 	}
+	if c.AdapterContract == javaadapter.Contract && javaadapter.Validate(baseline.Stdout) != nil {
+		return CaseResult{Case: c, Err: fmt.Errorf("baseline Java adapter output invalid")}
+	}
 
-	candidate := run.Execute(root, c.Candidate, stdin, timeout)
+	var candidate run.Result
+	if bindings != nil {
+		candidate = run.ExecuteIsolated(root, c.Candidate, stdin, timeout, candidateEnv)
+	} else {
+		candidate = run.Execute(root, c.Candidate, stdin, timeout)
+	}
 	if candidate.Err != nil {
 		return CaseResult{Case: c, Err: fmt.Errorf("candidate: %w", candidate.Err)}
 	}
 	if c.RequireExitZero && candidate.ExitCode != 0 {
 		return CaseResult{Case: c, Err: fmt.Errorf("candidate command exited %d", candidate.ExitCode)}
+	}
+	if c.AdapterContract == javaadapter.Contract && javaadapter.Validate(candidate.Stdout) != nil {
+		return CaseResult{Case: c, Err: fmt.Errorf("candidate Java adapter output invalid")}
 	}
 
 	var out compare.Outcome
@@ -553,8 +616,12 @@ func Print(w io.Writer, s Summary) {
 		}
 	}
 	cases, matched, unitsPassed := s.Totals()
+	behaviorUnits, aggregatePassed, aggregateUnits := s.UnitCounts()
 	fmt.Fprintf(w, "\n%d/%d units passed, %d/%d cases matched (exit %d)\n",
-		unitsPassed, len(s.Units), matched, cases, s.Exit)
+		unitsPassed, behaviorUnits, matched, cases, s.Exit)
+	if aggregateUnits > 0 {
+		fmt.Fprintf(w, "%d/%d aggregate rollups passed (no cases of their own)\n", aggregatePassed, aggregateUnits)
+	}
 }
 
 func diffsLine(diffs []compare.Diff) string {

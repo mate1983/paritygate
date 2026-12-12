@@ -64,11 +64,11 @@ func Escape(s string) string {
 // Print writes a Markdown inventory. No test execution occurs here.
 func Print(w io.Writer, entries []Entry) {
 	fmt.Fprint(w, "# Parity ledger\n\nInventory only; no case was run by this command.\n\n")
-	fmt.Fprintln(w, "| Unit | Title | Component | Scope | Status | Sources | Targets | Dependencies | Cases | Reason |")
-	fmt.Fprintln(w, "|---|---|---|---|---|---|---|---|---|---|")
+	fmt.Fprintln(w, "| Unit | Kind | Title | Component | Scope | Status | Sources | Targets | Dependencies | Cases | Reason |")
+	fmt.Fprintln(w, "|---|---|---|---|---|---|---|---|---|---|---|")
 	for _, e := range entries {
-		fmt.Fprintf(w, "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
-			Escape(e.ID), Escape(e.Title), Escape(e.Component), Escape(e.EffectiveScope()), e.Status,
+		fmt.Fprintf(w, "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
+			Escape(e.ID), Escape(e.EffectiveKind()), Escape(e.Title), Escape(e.Component), Escape(e.EffectiveScope()), e.Status,
 			Escape(References(e.Sources)), Escape(References(e.Targets)),
 			Escape(strings.Join(e.Deps, ", ")), Escape(e.Cases), Escape(e.Reason))
 	}

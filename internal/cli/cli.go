@@ -32,6 +32,8 @@ Usage:
   parity init    [--root DIR] [--force]
   parity units   [--root DIR] [--config FILE] [--json]
   parity ledger  [--root DIR] [--config FILE] [--json]
+  parity java-inventory [--root DIR] [--java PATH] [--javac PATH] [--timeout SECONDS]
+  parity artifact-digest --path FILE_OR_DIR
   parity capture [--root DIR] [--config FILE] [--unit ID ...]
   parity gate    [--root DIR] [--config FILE] [--unit ID ... | --full] [--feature ID] [--runtime-contract FILE] [--run-evidence DIR] [--test-evidence DIR] [--report] [--require-provenance] [--refresh-evidence] [--no-evidence-write] [--offline]
   parity tests   [--root DIR] [--config FILE] [--runtime-contract FILE] [--test-input FILE ...] [--min N] [--timeout SECONDS] [--evidence-dir DIR] -- COMMAND ... {report}
@@ -61,6 +63,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return cmdUnits(args[1:], stdout, stderr)
 	case "ledger":
 		return cmdLedger(args[1:], stdout, stderr)
+	case "java-inventory":
+		return cmdJavaInventory(args[1:], stdout, stderr)
+	case "artifact-digest":
+		return cmdArtifactDigest(args[1:], stdout, stderr)
 	case "capture":
 		return cmdCapture(args[1:], stdout, stderr)
 	case "gate":
@@ -241,7 +247,7 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 	noEvidenceWrite := fs.Bool("no-evidence-write", false, "do not modify the baseline evidence cache")
 	full := fs.Bool("full", false, "require all declared units including excluded scopes")
 	feature := fs.String("feature", "", "close the named feature using its complete declared state contract (requires --full)")
-	runtimeContract := fs.String("runtime-contract", "", "verify declared loopback response identities before and after the gate")
+	runtimeContract := fs.String("runtime-contract", "", "verify declared HTTP or process identities before and after the gate")
 	runEvidenceDir := fs.String("run-evidence", "", "write a new owner-only invocation evidence bundle")
 	testEvidenceDir := fs.String("test-evidence", "", "verify a fresh nonempty test run against the same inputs")
 	if code, ok := parse(fs, args, stdout); !ok {
@@ -281,11 +287,11 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 			return gate.ExitBroken
 		}
 		if *full && !checker.HasBinding() {
-			fmt.Fprintln(stderr, "parity: --full requires an environment-bound runtime probe")
+			fmt.Fprintln(stderr, "parity: --full requires bound runtime probes or process commands")
 			return gate.ExitBroken
 		}
 	}
-	m, _, err := manifest.Load(*root, *config)
+	m, manifestPath, manifestDigest, err := manifest.LoadWithDigest(*root, *config)
 	if err != nil {
 		fmt.Fprintf(stderr, "parity: %v\n", err)
 		return gate.ExitBroken
@@ -303,6 +309,16 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "no units to gate")
 		return gate.ExitBroken
 	}
+	var validatedCases map[string]string
+	if checker != nil {
+		if *offline {
+			return invalidBundle(stderr, "runtime contracts cannot bind offline captures")
+		}
+		validatedCases, err = checker.ValidateUnitsWithDigests(*root, selected)
+		if err != nil {
+			return invalidBundle(stderr, "case commands do not match the runtime contract")
+		}
+	}
 	var allUnits []manifest.Unit
 	if *report {
 		allUnits, err = m.Select(nil)
@@ -313,9 +329,11 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 	}
 	var verify func() error
 	digest := ""
+	var processBindings []runtimecheck.Binding
 	if checker != nil {
 		verify = checker.Verify
 		digest = checker.Digest()
+		processBindings = checker.ProcessBindings()
 	}
 	var requiredTests []string
 	if *full && m.Feature != nil {
@@ -329,7 +347,7 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 		}
 		var snapErr error
 		before, snapErr = runbundle.Take(*root, *config, enginePath, digest, selected)
-		if snapErr != nil {
+		if snapErr != nil || before.ManifestSHA256 != manifestDigest || (checker != nil && !runbundle.MatchesCases(before, validatedCases)) {
 			return invalidBundle(stderr, "cannot snapshot declared inputs")
 		}
 		if *testEvidenceDir != "" {
@@ -341,15 +359,23 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 			return invalidBundle(stderr, "run evidence directory must be new")
 		}
 	}
+	currentManifest, hashErr := runbundle.Hash(manifestPath)
+	if hashErr != nil || currentManifest != manifestDigest {
+		return invalidBundle(stderr, "manifest changed after selection")
+	}
 	sum := gate.Run(*root, selected, gate.Options{
-		Full: *full, VerifyRuntime: verify, RuntimeDigest: digest,
-		RefreshEvidence:   *refresh,
-		WriteReport:       false,
-		RequireProvenance: *provenance || *full,
-		Offline:           *offline,
-		NoEvidenceWrite:   *noEvidenceWrite,
-		AllUnits:          allUnits,
+		Full: *full, VerifyRuntime: verify, RuntimeDigest: digest, ProcessBindings: processBindings,
+		ValidatedCaseDigests: validatedCases,
+		RefreshEvidence:      *refresh,
+		WriteReport:          false,
+		RequireProvenance:    *provenance || *full,
+		Offline:              *offline,
+		NoEvidenceWrite:      *noEvidenceWrite,
+		AllUnits:             allUnits,
 	})
+	if currentManifest, hashErr = runbundle.Hash(manifestPath); hashErr != nil || currentManifest != manifestDigest {
+		markInvalid(&sum)
+	}
 	var after runbundle.Snapshot
 	if *runEvidenceDir != "" {
 		var snapErr error

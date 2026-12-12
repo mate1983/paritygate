@@ -4,13 +4,47 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"github.com/mate1983/paritygate/internal/runtimecheck"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 )
+
+func TestFullGateRejectsUnrelatedHTTPRuntimeBeforeRequests(t *testing.T) {
+	root := t.TempDir()
+	write := func(name string, data []byte) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var caseRequests atomic.Int32
+	probe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("identity")) }))
+	defer probe.Close()
+	compared := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { caseRequests.Add(1); _, _ = w.Write([]byte("same")) }))
+	defer compared.Close()
+	sum := sha256.Sum256([]byte("identity"))
+	contract, _ := json.Marshal(runtimecheck.Contract{Version: 1, Probes: []runtimecheck.Probe{
+		{ID: "old", Role: "baseline", URL: probe.URL, BaseEnv: "PARITY_HTTP_PROBE", SHA256: hex.EncodeToString(sum[:])},
+		{ID: "new", Role: "candidate", URL: probe.URL, BaseEnv: "PARITY_HTTP_PROBE", SHA256: hex.EncodeToString(sum[:])},
+	}})
+	write("runtime.json", contract)
+	t.Setenv("PARITY_HTTP_PROBE", probe.URL)
+	write("parity.yaml", []byte("version: 1\nunits:\n  - id: sample\n    cases: cases.jsonl\n"))
+	write("cases.jsonl", []byte(fmt.Sprintf(`{"id":"one","compare":"http","baseline":{"http":{"url":%q}},"candidate":{"http":{"url":%q}}}`+"\n", compared.URL, compared.URL)))
+	code, _, stderr := run("gate", "--root", root, "--full", "--runtime-contract", filepath.Join(root, "runtime.json"), "--test-evidence", filepath.Join(root, "tests"), "--run-evidence", filepath.Join(root, "run"))
+	if code != 2 || !strings.Contains(stderr, "runtime contract") {
+		t.Fatalf("unbound HTTP gate returned %d: %s", code, stderr)
+	}
+	if got := caseRequests.Load(); got != 0 {
+		t.Fatalf("unbound service was called %d times", got)
+	}
+}
 
 func TestFullGateBindsTestsRuntimeInputsAndReports(t *testing.T) {
 	root := t.TempDir()
@@ -36,15 +70,21 @@ units:
 	write("old.txt", "old")
 	write("candidate.txt", "candidate")
 	write("test-helper.py", "test source v1")
-	write("cases/sample.jsonl", `{"id":"one","require_exit_zero":true,"candidate_inputs":["candidate.txt"],"inputs":["old.txt"],"baseline":{"argv":["printf","ok"]},"candidate":{"argv":["printf","ok"]}}`+"\n")
 	body := "service identity"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(body)) }))
 	defer server.Close()
+	write("cases/sample.jsonl", fmt.Sprintf(`{"id":"one","compare":"http","candidate_inputs":["candidate.txt"],"inputs":["old.txt"],"baseline":{"http":{"url":%q}},"candidate":{"http":{"url":%q}}}`, server.URL, server.URL)+"\n")
 	digest := sha256.Sum256([]byte(body))
-	data, _ := json.Marshal(runtimecheck.Contract{Version: 1, Probes: []runtimecheck.Probe{{ID: "ui", URL: server.URL, SHA256: hex.EncodeToString(digest[:]), BaseEnv: "PARITY_TEST_URL"}}})
+	data, _ := json.Marshal(runtimecheck.Contract{Version: 1, Probes: []runtimecheck.Probe{
+		{ID: "baseline", Role: "baseline", URL: server.URL, SHA256: hex.EncodeToString(digest[:]), BaseEnv: "PARITY_TEST_URL"},
+		{ID: "candidate", Role: "candidate", URL: server.URL, SHA256: hex.EncodeToString(digest[:]), BaseEnv: "PARITY_TEST_URL"},
+	}})
 	write("runtime.json", string(data))
 	runtime := filepath.Join(root, "runtime.json")
 	t.Setenv("PARITY_TEST_URL", server.URL)
+	if code, _, stderr := run("gate", "--root", root, "--unit", "sample", "--offline", "--runtime-contract", runtime); code != 2 || !strings.Contains(stderr, "offline captures") {
+		t.Fatalf("unbound offline baseline accepted by runtime contract: code=%d stderr=%s", code, stderr)
+	}
 	tests := filepath.Join(root, "tests-run")
 	partial := filepath.Join(root, "partial-tests")
 	out := filepath.Join(root, "gate-run")

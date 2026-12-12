@@ -54,6 +54,19 @@ type Result struct {
 // status is data, not an error; Err is reserved for setup failures and
 // timeouts.
 func Execute(root string, side casefile.Side, stdin []byte, timeout time.Duration) Result {
+	return execute(root, side, stdin, timeout, nil, false)
+}
+
+// ExecuteIsolated runs a process with exactly the supplied environment, with
+// no inherited variables or case-level overrides.
+func ExecuteIsolated(root string, side casefile.Side, stdin []byte, timeout time.Duration, environment []string) Result {
+	if len(side.Env) != 0 {
+		return Result{ExitCode: -1, Err: errors.New("case environment conflicts with process contract")}
+	}
+	return execute(root, side, stdin, timeout, environment, true)
+}
+
+func execute(root string, side casefile.Side, stdin []byte, timeout time.Duration, environment []string, isolated bool) Result {
 	ctx := context.Background()
 	var cancel context.CancelFunc
 	if timeout > 0 {
@@ -82,7 +95,12 @@ func Execute(root string, side casefile.Side, stdin []byte, timeout time.Duratio
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	configureProcess(cmd)
 	cmd.Dir = base
-	cmd.Env = append(os.Environ(), side.Env...)
+	if isolated {
+		cmd.Env = make([]string, len(environment))
+		copy(cmd.Env, environment)
+	} else {
+		cmd.Env = append(os.Environ(), side.Env...)
+	}
 	if len(stdin) > 0 {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}

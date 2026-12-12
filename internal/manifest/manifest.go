@@ -3,6 +3,7 @@ package manifest
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -41,6 +42,7 @@ type Reference struct {
 // Unit is one behavior being ported, together with the cases that prove it.
 type Unit struct {
 	ID        string      `yaml:"id" json:"id"`
+	Kind      string      `yaml:"kind,omitempty" json:"kind,omitempty"`
 	Title     string      `yaml:"title,omitempty" json:"title,omitempty"`
 	Component string      `yaml:"component,omitempty" json:"component,omitempty"`
 	Scope     string      `yaml:"scope,omitempty" json:"scope,omitempty"`
@@ -61,33 +63,48 @@ func (u Unit) EffectiveScope() string {
 	return u.Scope
 }
 
+// EffectiveKind distinguishes behavior units from dependency-only rollups.
+func (u Unit) EffectiveKind() string {
+	if u.Kind == "" {
+		return "behavior"
+	}
+	return u.Kind
+}
+
 // Load reads the manifest at config (relative to root unless absolute).
 func Load(root, config string) (*Manifest, string, error) {
+	m, path, _, err := LoadWithDigest(root, config)
+	return m, path, err
+}
+
+// LoadWithDigest hashes the exact manifest bytes that were parsed and selected.
+func LoadWithDigest(root, config string) (*Manifest, string, string, error) {
 	path := config
 	if !filepath.IsAbs(path) {
 		path = filepath.Join(root, config)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, path, fmt.Errorf("read manifest %s: %w", path, err)
+		return nil, path, "", fmt.Errorf("read manifest %s: %w", path, err)
 	}
 	var m Manifest
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
 	if err := dec.Decode(&m); err != nil {
-		return nil, path, fmt.Errorf("parse manifest %s: %w", path, err)
+		return nil, path, "", fmt.Errorf("parse manifest %s: %w", path, err)
 	}
 	var extra any
 	if err := dec.Decode(&extra); err != io.EOF {
 		if err != nil {
-			return nil, path, fmt.Errorf("parse manifest %s: %w", path, err)
+			return nil, path, "", fmt.Errorf("parse manifest %s: %w", path, err)
 		}
-		return nil, path, fmt.Errorf("manifest %s must contain exactly one YAML document", path)
+		return nil, path, "", fmt.Errorf("manifest %s must contain exactly one YAML document", path)
 	}
 	if err := m.Validate(); err != nil {
-		return nil, path, err
+		return nil, path, "", err
 	}
-	return &m, path, nil
+	sum := sha256.Sum256(data)
+	return &m, path, fmt.Sprintf("%x", sum), nil
 }
 
 // Validate checks identifiers, references and dependency cycles.
@@ -115,6 +132,12 @@ func (m *Manifest) Validate() error {
 		}
 		covered := make(map[string]bool, len(states))
 		for _, u := range m.Units {
+			if u.Kind == "aggregate" {
+				if len(u.States) != 0 {
+					return fmt.Errorf("aggregate %q cannot claim feature states", u.ID)
+				}
+				continue
+			}
 			if len(u.States) == 0 {
 				return fmt.Errorf("feature unit %q must declare states", u.ID)
 			}
@@ -149,6 +172,22 @@ func (m *Manifest) Validate() error {
 		}
 		seen[key] = true
 		exact[u.ID] = true
+		switch u.Kind {
+		case "":
+		case "aggregate":
+			if len(u.Deps) == 0 || u.Cases != "" {
+				return fmt.Errorf("aggregate %q needs dependencies and cannot declare cases", u.ID)
+			}
+			deps := make(map[string]bool, len(u.Deps))
+			for _, dep := range u.Deps {
+				if deps[dep] {
+					return fmt.Errorf("aggregate %q repeats dependency %q", u.ID, dep)
+				}
+				deps[dep] = true
+			}
+		default:
+			return fmt.Errorf("unit %q: unknown kind %q", u.ID, u.Kind)
+		}
 		switch u.EffectiveScope() {
 		case "included":
 		case "pending", "excluded":

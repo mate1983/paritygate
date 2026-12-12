@@ -52,6 +52,12 @@ type HTTPOptions struct {
 	JSONOptions
 }
 
+// ValidateJSON rejects invalid JSON and ambiguous duplicate object keys.
+func ValidateJSON(data []byte) error {
+	_, err := decodeJSON(data)
+	return err
+}
+
 // Exec compares exit status, stdout bytes and stderr bytes.
 func Exec(baseline, candidate run.Result) Outcome {
 	var diffs []Diff

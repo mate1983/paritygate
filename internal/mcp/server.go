@@ -347,6 +347,12 @@ func buildReport(sum gate.Summary) gateReport {
 	report := gateReport{Exit: sum.Exit, Units: make([]unitReport, 0, len(sum.Units))}
 	cases, matched, passed := sum.Totals()
 	report.Summary = map[string]int{"cases": cases, "matched": matched, "unitsPassed": passed}
+	behaviorUnits, aggregatePassed, aggregateUnits := sum.UnitCounts()
+	if aggregateUnits > 0 {
+		report.Summary["unitsTotal"] = behaviorUnits
+		report.Summary["aggregatesPassed"] = aggregatePassed
+		report.Summary["aggregatesTotal"] = aggregateUnits
+	}
 	for _, u := range sum.Units {
 		ur := unitReport{ID: u.Unit.ID, Title: u.Unit.Title, Status: u.Status()}
 		for _, c := range u.Cases {

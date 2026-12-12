@@ -26,6 +26,7 @@ func Fingerprints(root string, unit manifest.Unit, cases []casefile.Case) (map[s
 		definition := struct {
 			ID                 string               `json:"id"`
 			Compare            string               `json:"compare"`
+			AdapterContract    string               `json:"adapter_contract,omitempty"`
 			Stdin              string               `json:"stdin"`
 			StdinFile          string               `json:"stdin_file"`
 			StdinHex           string               `json:"stdin_hex"`
@@ -40,7 +41,7 @@ func Fingerprints(root string, unit manifest.Unit, cases []casefile.Case) (map[s
 			CompareHeaders     []string             `json:"compare_headers"`
 			Baseline           casefile.Side        `json:"baseline"`
 			Sources            []manifest.Reference `json:"sources"`
-		}{c.ID, c.Compare, c.Stdin, c.StdinFile, c.StdinHex, c.StdinBase64, c.TimeoutMS, c.RequireExitZero, c.AllowNonzeroReason, c.Inputs, c.IgnorePaths, c.SortArrays, c.SortPaths, c.CompareHeaders, c.Baseline, unit.Sources}
+		}{c.ID, c.Compare, c.AdapterContract, c.Stdin, c.StdinFile, c.StdinHex, c.StdinBase64, c.TimeoutMS, c.RequireExitZero, c.AllowNonzeroReason, c.Inputs, c.IgnorePaths, c.SortArrays, c.SortPaths, c.CompareHeaders, c.Baseline, unit.Sources}
 		data, err := json.Marshal(definition)
 		if err != nil {
 			return nil, fmt.Errorf("fingerprint case %q: %w", c.ID, err)

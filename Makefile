@@ -14,10 +14,10 @@ vet:
 	go vet ./...
 
 fmt:
-	gofmt -w .
+	find . -type d -name .parity -prune -o -type f -name '*.go' -exec gofmt -w {} +
 
 check: vet test
-	@out=$$(gofmt -l .); if [ -n "$$out" ]; then echo "gofmt needed:"; echo "$$out"; exit 1; fi
+	@out=$$(find . -type d -name .parity -prune -o -type f -name '*.go' -exec gofmt -l {} +); if [ -n "$$out" ]; then echo "gofmt needed:"; echo "$$out"; exit 1; fi
 
 demo: build
 	./$(BIN) gate --root $(DEMO) --unit demo-echo

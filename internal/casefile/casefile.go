@@ -3,6 +3,7 @@ package casefile
 
 import (
 	"bufio"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -52,6 +53,8 @@ type Case struct {
 	ID string `json:"id"`
 	// Compare selects the comparator: exec (default), json, frame, image or http.
 	Compare string `json:"compare,omitempty"`
+	// AdapterContract enables fail-closed validation of a specific output envelope.
+	AdapterContract string `json:"adapter_contract,omitempty"`
 	// Stdin variants feed the same bytes to both commands. At most one may be set.
 	Stdin       string `json:"stdin,omitempty"`
 	StdinFile   string `json:"stdin_file,omitempty"`
@@ -91,19 +94,27 @@ func (c Case) Mode() string {
 // Load reads a JSONL case file. Blank lines and lines starting with # are
 // ignored.
 func Load(root, rel string) ([]Case, error) {
+	cases, _, err := LoadWithDigest(root, rel)
+	return cases, err
+}
+
+// LoadWithDigest hashes exactly the bytes parsed into the returned cases.
+// The caller can bind validation and execution to this same snapshot.
+func LoadWithDigest(root, rel string) ([]Case, string, error) {
 	path := rel
 	if !filepath.IsAbs(path) {
 		path = filepath.Join(root, rel)
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf("open cases %s: %w", path, err)
+		return nil, "", fmt.Errorf("open cases %s: %w", path, err)
 	}
 	defer f.Close()
 
 	var cases []Case
 	seen := map[string]bool{}
-	sc := bufio.NewScanner(f)
+	h := sha256.New()
+	sc := bufio.NewScanner(io.TeeReader(f, h))
 	sc.Buffer(make([]byte, 1024*1024), 8*1024*1024)
 	line := 0
 	for sc.Scan() {
@@ -116,27 +127,27 @@ func Load(root, rel string) ([]Case, error) {
 		dec := json.NewDecoder(strings.NewReader(text))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&c); err != nil {
-			return nil, fmt.Errorf("%s:%d: %w", path, line, err)
+			return nil, "", fmt.Errorf("%s:%d: %w", path, line, err)
 		}
 		if err := dec.Decode(new(any)); err != io.EOF {
-			return nil, fmt.Errorf("%s:%d: trailing JSON data", path, line)
+			return nil, "", fmt.Errorf("%s:%d: trailing JSON data", path, line)
 		}
 		if err := c.validate(); err != nil {
-			return nil, fmt.Errorf("%s:%d: %w", path, line, err)
+			return nil, "", fmt.Errorf("%s:%d: %w", path, line, err)
 		}
 		if seen[c.ID] {
-			return nil, fmt.Errorf("%s:%d: duplicate case id %q", path, line, c.ID)
+			return nil, "", fmt.Errorf("%s:%d: duplicate case id %q", path, line, c.ID)
 		}
 		seen[c.ID] = true
 		cases = append(cases, c)
 	}
 	if err := sc.Err(); err != nil {
-		return nil, fmt.Errorf("read cases %s: %w", path, err)
+		return nil, "", fmt.Errorf("read cases %s: %w", path, err)
 	}
 	if len(cases) == 0 {
-		return nil, fmt.Errorf("%s: no cases", path)
+		return nil, "", fmt.Errorf("%s: no cases", path)
 	}
-	return cases, nil
+	return cases, hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func (c Case) validate() error {
@@ -147,6 +158,11 @@ func (c Case) validate() error {
 	case "", ModeExec, ModeJSON, ModeFrame, ModeImage, ModeHTTP:
 	default:
 		return fmt.Errorf("case %q: unknown compare mode %q", c.ID, c.Compare)
+	}
+	if c.AdapterContract != "" {
+		if c.AdapterContract != "java-oracle-v1" || c.Mode() != ModeJSON || !c.RequireExitZero || len(c.IgnorePaths) != 0 || len(c.SortPaths) != 0 || c.SortArrays {
+			return fmt.Errorf("case %q: invalid Java adapter contract or comparison options", c.ID)
+		}
 	}
 	if c.TimeoutMS < 0 || int64(c.TimeoutMS) > MaxTimeoutMS {
 		return fmt.Errorf("case %q: timeout_ms must be between 0 and %d", c.ID, MaxTimeoutMS)

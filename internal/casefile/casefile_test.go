@@ -2,11 +2,27 @@ package casefile
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestLoadWithDigestHashesTheParsedBytes(t *testing.T) {
+	dir := t.TempDir()
+	body := "# synthetic case\r\n" + `{"id":"one","baseline":{"argv":["true"]},"candidate":{"argv":["true"]}}` + "\r\n"
+	writeCaseFile(t, dir, body)
+	cases, got, err := LoadWithDigest(dir, "cases.jsonl")
+	if err != nil || len(cases) != 1 || cases[0].ID != "one" {
+		t.Fatalf("cases=%v err=%v", cases, err)
+	}
+	sum := sha256.Sum256([]byte(body))
+	if got != hex.EncodeToString(sum[:]) {
+		t.Fatalf("digest %s did not cover the parsed bytes", got)
+	}
+}
 
 func writeCaseFile(t *testing.T, dir, body string) string {
 	t.Helper()

@@ -57,15 +57,8 @@ func Take(root, config, engine, runtime string, units []manifest.Unit) (Snapshot
 	for _, u := range units {
 		item := Unit{ID: u.ID, Scope: u.EffectiveScope()}
 		if u.EffectiveScope() == "included" && u.Cases != "" {
-			p = u.Cases
-			if !filepath.IsAbs(p) {
-				p = filepath.Join(root, p)
-			}
-			if item.CasesSHA256, err = fileHash(p); err != nil {
-				return s, err
-			}
 			var cases []casefile.Case
-			if cases, err = casefile.Load(root, u.Cases); err != nil {
+			if cases, item.CasesSHA256, err = casefile.LoadWithDigest(root, u.Cases); err != nil {
 				return s, err
 			}
 			if item.Baseline, err = evidence.Fingerprints(root, u, cases); err != nil {
@@ -82,4 +75,25 @@ func Take(root, config, engine, runtime string, units []manifest.Unit) (Snapshot
 	}
 	return s, nil
 }
+
+// MatchesCases ensures a snapshot contains exactly the case bytes that were
+// checked against the runtime contract. Nil is reserved for unbound runs.
+func MatchesCases(snapshot Snapshot, digests map[string]string) bool {
+	if digests == nil {
+		return false
+	}
+	matched := 0
+	for _, unit := range snapshot.Units {
+		if unit.CasesSHA256 == "" {
+			continue
+		}
+		want, ok := digests[unit.ID]
+		if !ok || want != unit.CasesSHA256 {
+			return false
+		}
+		matched++
+	}
+	return matched == len(digests)
+}
+
 func Hash(path string) (string, error) { return fileHash(path) }

@@ -38,13 +38,17 @@ func writeMarkdown(path string, s Summary) error {
 		fmt.Fprintf(&b, "- runtime contract sha256: %s\n", s.RuntimeDigest)
 	}
 	cases, matched, unitsPassed := s.Totals()
-	fmt.Fprintf(&b, "- units passed: %d/%d\n", unitsPassed, len(s.Units))
+	behaviorUnits, aggregatePassed, aggregateUnits := s.UnitCounts()
+	fmt.Fprintf(&b, "- units passed: %d/%d\n", unitsPassed, behaviorUnits)
+	if aggregateUnits > 0 {
+		fmt.Fprintf(&b, "- aggregate rollups: %d/%d (no cases of their own)\n", aggregatePassed, aggregateUnits)
+	}
 	fmt.Fprintf(&b, "- cases matched / listed: %d/%d (not a coverage measure)\n", matched, cases)
 	fmt.Fprintf(&b, "- exit: %d\n\n", s.Exit)
-	b.WriteString("| unit | title | component | scope | status | sources | targets | dependencies | evidence | reason |\n|---|---|---|---|---|---|---|---|---|---|\n")
+	b.WriteString("| unit | kind | title | component | scope | status | sources | targets | dependencies | evidence | reason |\n|---|---|---|---|---|---|---|---|---|---|---|\n")
 	for _, u := range s.Units {
-		fmt.Fprintf(&b, "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
-			ledger.Escape(u.Unit.ID), ledger.Escape(u.Unit.Title), ledger.Escape(u.Unit.Component), ledger.Escape(u.Unit.EffectiveScope()), u.Status(),
+		fmt.Fprintf(&b, "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
+			ledger.Escape(u.Unit.ID), ledger.Escape(u.Unit.EffectiveKind()), ledger.Escape(u.Unit.Title), ledger.Escape(u.Unit.Component), ledger.Escape(u.Unit.EffectiveScope()), u.Status(),
 			ledger.Escape(ledger.References(u.Unit.Sources)), ledger.Escape(ledger.References(u.Unit.Targets)),
 			ledger.Escape(strings.Join(u.Unit.Deps, ", ")), ledger.Escape(strings.Join(u.Unit.Evidence, ", ")), ledger.Escape(u.Unit.Reason))
 	}

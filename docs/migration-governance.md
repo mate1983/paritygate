@@ -250,6 +250,18 @@ These are implementation priorities, not claims of existing capability:
 
 New automation MUST preserve the existing fail-closed semantics and MUST NOT turn a weakly identified cached pass into a release approval.
 
+### Java source and process evidence
+
+The development CLI can produce a read-only, candidate-only Java source
+inventory and compare selected methods through the supplied Java oracle. A
+version-2 process contract binds exact commands, declared file or tree hashes
+and non-inherited environments before and after a run. Aggregate nodes report
+only their declared dependencies and do not count as independently executed
+behavior cases. See [Java-to-Go comparison](java-migration.md) for usage and
+limits. Source discovery, declared classpaths and process hashes do not prove
+complete coverage, actual deployment identity, build provenance, external state
+or acceptance; those remain separate evidence requirements.
+
 ### Feature test execution identity
 
 A feature MAY declare `required_tests` containing exact JUnit testcase `name` attributes. Full gates and run verification reject reports missing a required name or repeating it. This prevents a single selected case from satisfying a declared full-suite contract merely by setting a low test-count minimum. Partial tests and `verify-tests` remain scoped checks, not feature closure. Required names do not prove the quality or completeness of assertions, test data or undeclared dependencies; those remain reviewer responsibilities.

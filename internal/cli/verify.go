@@ -58,7 +58,7 @@ func cmdVerifyRun(args []string, stdout, stderr io.Writer) int {
 	if err != nil || c.Digest() != ev.Before.RuntimeSHA256 || c.Verify() != nil {
 		return invalidBundle(stderr, "runtime identity is unavailable or changed")
 	}
-	m, _, err := manifest.Load(*root, *config)
+	m, _, manifestDigest, err := manifest.LoadWithDigest(*root, *config)
 	if err != nil {
 		return invalidBundle(stderr, "manifest unavailable")
 	}
@@ -66,16 +66,24 @@ func cmdVerifyRun(args []string, stdout, stderr io.Writer) int {
 	for _, u := range ev.Before.Units {
 		ids = append(ids, u.ID)
 	}
+	if ev.Full {
+		// A full run must still cover every unit in the parsed manifest.
+		ids = nil
+	}
 	units, err := m.Select(ids)
 	if err != nil {
 		return invalidBundle(stderr, "unit selection changed")
+	}
+	validatedCases, err := c.ValidateUnitsWithDigests(*root, units)
+	if err != nil {
+		return invalidBundle(stderr, "case commands do not match the runtime contract")
 	}
 	exe, err := os.Executable()
 	if err != nil {
 		return gate.ExitBroken
 	}
 	now, err := runbundle.Take(*root, *config, exe, c.Digest(), units)
-	if err != nil || !sameSnapshot(ev.Before, now) {
+	if err != nil || now.ManifestSHA256 != manifestDigest || !runbundle.MatchesCases(now, validatedCases) || !sameSnapshot(ev.Before, now) {
 		return invalidBundle(stderr, "declared inputs or executable changed")
 	}
 	if ev.Full {
@@ -114,7 +122,7 @@ func cmdVerifyTests(args []string, stdout, stderr io.Writer) int {
 	if err != nil || !c.HasBinding() || c.Verify() != nil {
 		return invalidBundle(stderr, "test runtime identity is unavailable or changed")
 	}
-	m, _, err := manifest.Load(*root, *config)
+	m, _, manifestDigest, err := manifest.LoadWithDigest(*root, *config)
 	if err != nil {
 		return invalidBundle(stderr, "manifest unavailable")
 	}
@@ -122,12 +130,16 @@ func cmdVerifyTests(args []string, stdout, stderr io.Writer) int {
 	if err != nil || len(units) == 0 {
 		return invalidBundle(stderr, "manifest has no units")
 	}
+	validatedCases, err := c.ValidateUnitsWithDigests(*root, units)
+	if err != nil {
+		return invalidBundle(stderr, "case commands do not match the runtime contract")
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return gate.ExitBroken
 	}
 	snapshot, err := runbundle.Take(*root, *config, exe, c.Digest(), units)
-	if err != nil {
+	if err != nil || snapshot.ManifestSHA256 != manifestDigest || !runbundle.MatchesCases(snapshot, validatedCases) {
 		return invalidBundle(stderr, "cannot snapshot test inputs")
 	}
 	if err := verifyTestEvidence(*dir, snapshot, *root, nil); err != nil {

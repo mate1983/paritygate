@@ -12,6 +12,7 @@ import (
 	"github.com/mate1983/paritygate/internal/casefile"
 	"github.com/mate1983/paritygate/internal/evidence"
 	"github.com/mate1983/paritygate/internal/fetch"
+	"github.com/mate1983/paritygate/internal/javaadapter"
 	"github.com/mate1983/paritygate/internal/manifest"
 	"github.com/mate1983/paritygate/internal/record"
 	"github.com/mate1983/paritygate/internal/run"
@@ -57,12 +58,18 @@ func Run(root string, units []manifest.Unit) Summary {
 		default:
 			var blocked []string
 			for _, dep := range u.Deps {
-				if status[dep] != "CAPTURED" {
+				if status[dep] != "CAPTURED" && status[dep] != "AGGREGATE_CAPTURED" {
 					blocked = append(blocked, dep)
 				}
 			}
 			if len(blocked) > 0 {
 				res = UnitResult{Unit: u, State: "BLOCKED", Err: fmt.Errorf("prerequisites were not captured")}
+			} else if u.Kind == "aggregate" {
+				if len(u.Deps) == 0 || u.Cases != "" {
+					res = UnitResult{Unit: u, State: "ERROR", Err: fmt.Errorf("aggregate needs dependencies and cannot declare cases")}
+				} else {
+					res = UnitResult{Unit: u, State: "AGGREGATE_CAPTURED"}
+				}
 			} else {
 				res = captureUnit(root, u)
 				if res.Err == nil && res.Failed == 0 {
@@ -171,6 +178,9 @@ func captureCase(root string, c casefile.Case) (record.CaseCapture, error) {
 	if c.RequireExitZero && res.ExitCode != 0 {
 		return record.FromExec(res), fmt.Errorf("baseline command exited %d", res.ExitCode)
 	}
+	if c.AdapterContract == javaadapter.Contract && javaadapter.Validate(res.Stdout) != nil {
+		return record.FromExec(res), fmt.Errorf("baseline Java adapter output invalid")
+	}
 	return record.FromExec(res), nil
 }
 
@@ -190,6 +200,10 @@ func Print(w io.Writer, s Summary) {
 		}
 		if u.State == "EXCLUDED" {
 			fmt.Fprintf(w, "UNIT %-48s EXCLUDED\n", u.Unit.ID)
+			continue
+		}
+		if u.State == "AGGREGATE_CAPTURED" {
+			fmt.Fprintf(w, "UNIT %-48s AGGREGATE_CAPTURED\n", u.Unit.ID)
 			continue
 		}
 		fmt.Fprintf(w, "UNIT %-48s CAPTURED %d, failed %d\n", u.Unit.ID, u.Captured, u.Failed)

@@ -30,6 +30,10 @@ stricter gates. It supports five comparators, offline capture and an MCP server:
 
 `json` and `http` also support ignored paths and order-insensitive arrays.
 `capture` records baselines once so `gate --offline` can replay them.
+The working tree also includes a read-only Java source inventory, an explicit
+Java method oracle, process/artifact identity contracts and dependency-only
+aggregate nodes. See [Java-to-Go comparison](docs/java-migration.md) for their
+scope and limitations.
 This is a development version; an install of an existing published version does
 not include these changes until a release is made.
 
@@ -322,6 +326,8 @@ and contain raw data.
 parity init    [--root DIR] [--force]
 parity units   [--root DIR] [--config FILE] [--json]
 parity ledger  [--root DIR] [--config FILE] [--json]
+parity java-inventory [--root DIR] [--java PATH] [--javac PATH] [--timeout SECONDS]
+parity artifact-digest --path FILE_OR_DIR
 parity capture [--root DIR] [--config FILE] [--unit ID ...]
 parity gate    [--root DIR] [--config FILE] [--unit ID ... | --full] [--feature ID] [--runtime-contract FILE] [--test-evidence DIR] [--run-evidence DIR] [--report] [--require-provenance] [--refresh-evidence] [--no-evidence-write] [--offline]
 parity tests   [--root DIR] [--config FILE] [--runtime-contract FILE] [--test-input FILE ...] [--min N] [--evidence-dir DIR] -- COMMAND ... {report}
@@ -393,8 +399,8 @@ MIT. See [LICENSE](LICENSE).
 The development CLI supports an explicit strict manifest gate. A strict run
 requires every unit in its declared manifest to pass; pending and excluded
 units make the strict gate fail. It refuses `--unit` selection, requires source/target provenance
-declarations, a loopback runtime contract, a fresh nonempty test report and a
-new invocation-owned evidence directory. It still does **not** discover missing
+declarations, a bound runtime contract (loopback HTTP or process), a fresh
+nonempty test report and a new invocation-owned evidence directory. It still does **not** discover missing
 business requirements or prove equal data, authorization, untracked runtime
 dependencies, external state or user acceptance. Use a dedicated reviewed
 manifest containing all requirements for one vertical feature; a `--full`
@@ -426,17 +432,41 @@ declared counts for every nested suite. Suite-level errors and failures,
 disabled cases, unknown statuses and ambiguous duplicate attributes cannot be
 silently treated as a successful test run.
 
-A runtime contract is JSON, version 1, with `probes` containing unique `id`,
+A version-1 HTTP runtime contract is JSON with `probes` containing unique `id`,
 credential-free literal loopback HTTP `url` (no query or fragment), and the
-lowercase SHA-256 of the complete expected response. For a strict run at least
-one probe must also declare `base_env`, the name of an environment variable whose
-base URL must equal the probe origin during both tests and gate execution. This
-checks the declared variable; it cannot prove that arbitrary test code actually
-uses that variable. The response must be HTTP
+lowercase SHA-256 of the complete expected response. Each compared HTTP side
+must match the origin of a probe with its explicit `role` (`baseline` or
+`candidate`) and `base_env`: the named environment variable must equal that
+probe's origin during both tests and gate execution. Probe-only contracts cannot
+bind command cases. Existing contracts without both roles must be updated before
+they can bind cases or satisfy a full gate. This checks the declared variable
+and case origin; it cannot prove that arbitrary test code actually uses that
+variable or that a probe identifies the deployed binary. The response must be HTTP
 200, at most 8 MiB, without redirects. The same contract is checked before and
 after the gate; the response digest is a narrowly scoped identity check, not
 proof of the executable, database, permissions, or a trusted remote deployment.
 Do not derive an expected digest from an unverified service and call it proof.
+Version-2 process contracts instead bind exact commands, explicit artifacts and
+non-inherited environments; their classpath and offline limitations are in
+[Java-to-Go comparison](docs/java-migration.md#process-and-artifact-identity).
+Neither runtime contract can be combined with `--offline`: existing captures
+do not bind the runtime that produced the baseline.
+Runtime-bound gates bind the exact parsed case bytes and manifest to validation,
+the run snapshot and execution. A replacement between these steps is an
+execution error, not a match. `parity tests` and evidence verification also
+reject a case or manifest snapshot different from what was validated.
+
+For example, the two case URLs in the HTTP example above can be bound with:
+
+```json
+{"version":1,"probes":[
+  {"id":"old","role":"baseline","url":"http://127.0.0.1:8081/identity","base_env":"PARITY_OLD_URL","sha256":"REPLACE_WITH_REVIEWED_RESPONSE_SHA256"},
+  {"id":"new","role":"candidate","url":"http://127.0.0.1:8082/identity","base_env":"PARITY_NEW_URL","sha256":"REPLACE_WITH_REVIEWED_RESPONSE_SHA256"}
+]}
+```
+
+Set each environment variable to the corresponding origin and replace both
+placeholder digests with independently verified lowercase SHA-256 values.
 
 `parity gate --full --root DIR --config parity.yaml --runtime-contract FILE
 --test-evidence TEST_DIR --run-evidence NEW_DIR` binds the current engine,

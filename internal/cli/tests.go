@@ -87,7 +87,7 @@ func cmdTests(args []string, stdout, stderr io.Writer) int {
 		if engineErr != nil {
 			return invalidBundle(stderr, "cannot identify executable")
 		}
-		m, _, err := manifest.Load(*root, *config)
+		m, _, manifestDigest, err := manifest.LoadWithDigest(*root, *config)
 		if err != nil {
 			return invalidBundle(stderr, "cannot load test manifest")
 		}
@@ -95,8 +95,15 @@ func cmdTests(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			return invalidBundle(stderr, "cannot select test manifest")
 		}
+		var validatedCases map[string]string
+		if checker != nil {
+			validatedCases, err = checker.ValidateUnitsWithDigests(*root, units)
+			if err != nil {
+				return invalidBundle(stderr, "case commands do not match the runtime contract")
+			}
+		}
 		snap, err := runbundle.Take(*root, *config, engine, runtimeDigest, units)
-		if err != nil {
+		if err != nil || snap.ManifestSHA256 != manifestDigest || (checker != nil && !runbundle.MatchesCases(snap, validatedCases)) {
 			return invalidBundle(stderr, "cannot snapshot test inputs")
 		}
 		before = &snap
