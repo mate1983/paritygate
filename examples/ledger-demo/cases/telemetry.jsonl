@@ -1,0 +1,2 @@
+{"id":"normal","compare":"json","stdin":"25","inputs":["legacy.sh"],"baseline":{"argv":["sh","legacy.sh"]},"candidate":{"argv":["sh","candidate.sh"]}}
+{"id":"zero","compare":"json","stdin":"0","inputs":["legacy.sh"],"baseline":{"argv":["sh","legacy.sh"]},"candidate":{"argv":["sh","candidate.sh"]}}

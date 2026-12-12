@@ -1,0 +1,128 @@
+package cli
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"github.com/mate1983/paritygate/internal/runtimecheck"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestFullGateBindsTestsRuntimeInputsAndReports(t *testing.T) {
+	root := t.TempDir()
+	write := func(name, contents string) {
+		t.Helper()
+		p := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("parity.yaml", `version: 1
+feature: {id: example-feature, required_states: [normal], required_tests: [one, two]}
+units:
+  - id: sample
+    states: [normal]
+    sources: [{repository: old, revision: oldhash, paths: [old.txt]}]
+    targets: [{repository: new, revision: newhash, paths: [candidate.txt]}]
+    cases: cases/sample.jsonl
+`)
+	write("old.txt", "old")
+	write("candidate.txt", "candidate")
+	write("test-helper.py", "test source v1")
+	write("cases/sample.jsonl", `{"id":"one","require_exit_zero":true,"candidate_inputs":["candidate.txt"],"inputs":["old.txt"],"baseline":{"argv":["printf","ok"]},"candidate":{"argv":["printf","ok"]}}`+"\n")
+	body := "service identity"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(body)) }))
+	defer server.Close()
+	digest := sha256.Sum256([]byte(body))
+	data, _ := json.Marshal(runtimecheck.Contract{Version: 1, Probes: []runtimecheck.Probe{{ID: "ui", URL: server.URL, SHA256: hex.EncodeToString(digest[:]), BaseEnv: "PARITY_TEST_URL"}}})
+	write("runtime.json", string(data))
+	runtime := filepath.Join(root, "runtime.json")
+	t.Setenv("PARITY_TEST_URL", server.URL)
+	tests := filepath.Join(root, "tests-run")
+	partial := filepath.Join(root, "partial-tests")
+	out := filepath.Join(root, "gate-run")
+	t.Setenv("PARITY_TEST_URL", "http://127.0.0.1:1")
+	if code, _, _ := run("tests", "--root", root, "--config", "parity.yaml", "--runtime-contract", runtime, "--test-input", "test-helper.py", "--evidence-dir", filepath.Join(root, "bad-tests"), "--", "sh", "-c", `touch should-not-run; printf '<testsuite><testcase/></testsuite>' > "$1"`, "_", "{report}"); code != 2 {
+		t.Fatal("tests accepted a mismatched runtime address")
+	}
+	if _, err := os.Stat(filepath.Join(root, "should-not-run")); !os.IsNotExist(err) {
+		t.Fatal("test command ran despite wrong service")
+	}
+	t.Setenv("PARITY_TEST_URL", server.URL)
+	code, _, errOut := run("tests", "--root", root, "--config", "parity.yaml", "--runtime-contract", runtime, "--test-input", "candidate.txt", "--test-input", "test-helper.py", "--evidence-dir", partial, "--", "sh", "-c", `printf '<testsuite><testcase name="one"/></testsuite>' > "$1"`, "_", "{report}")
+	if code != 0 {
+		t.Fatalf("partial tests: %d %s", code, errOut)
+	}
+	if code, _, _ := run("gate", "--root", root, "--full", "--feature", "example-feature", "--runtime-contract", runtime, "--test-evidence", partial, "--run-evidence", filepath.Join(root, "partial-gate")); code != 2 {
+		t.Fatal("partial test report accepted for full feature")
+	}
+	code, _, errOut = run("tests", "--root", root, "--config", "parity.yaml", "--runtime-contract", runtime, "--test-input", "candidate.txt", "--test-input", "test-helper.py", "--evidence-dir", tests, "--", "sh", "-c", `printf '<testsuite><testcase name="one"/><testcase name="two"/></testsuite>' > "$1"`, "_", "{report}")
+	if code != 0 {
+		t.Fatalf("test command: %d %s", code, errOut)
+	}
+	if code, _, _ := run("verify-tests", "--root", root, "--dir", tests, "--runtime-contract", runtime); code != 0 {
+		t.Fatal("valid test evidence rejected")
+	}
+	write("candidate.txt", "changed")
+	if code, _, _ := run("verify-tests", "--root", root, "--dir", tests, "--runtime-contract", runtime); code != 2 {
+		t.Fatal("stale test evidence accepted by preflight")
+	}
+	if code, _, _ := run("gate", "--root", root, "--full", "--runtime-contract", runtime, "--test-evidence", tests, "--run-evidence", out); code != 2 {
+		t.Fatal("stale tests accepted")
+	}
+	write("candidate.txt", "candidate")
+	if code, _, _ := run("gate", "--root", root, "--full", "--feature", "different", "--runtime-contract", runtime, "--test-evidence", tests, "--run-evidence", out); code != 2 {
+		t.Fatal("wrong feature accepted")
+	}
+	if code, _, _ := run("gate", "--root", root, "--feature", "example-feature"); code != 2 {
+		t.Fatal("feature without full gate accepted")
+	}
+	code, _, errOut = run("gate", "--root", root, "--full", "--feature", "example-feature", "--runtime-contract", runtime, "--test-evidence", tests, "--run-evidence", out)
+	if code != 0 {
+		t.Fatalf("full gate: %d %s", code, errOut)
+	}
+	verify := func() int {
+		code, _, _ := run("verify-run", "--root", root, "--dir", out, "--runtime-contract", runtime)
+		return code
+	}
+	if verify() != 0 {
+		t.Fatal("valid evidence rejected")
+	}
+	t.Setenv("PARITY_TEST_URL", "http://127.0.0.1:1")
+	if verify() != 2 {
+		t.Fatal("wrong test service environment accepted")
+	}
+	t.Setenv("PARITY_TEST_URL", server.URL)
+	write("test-helper.py", "test source v2")
+	if verify() != 2 {
+		t.Fatal("changed test source accepted")
+	}
+	write("test-helper.py", "test source v1")
+	write("candidate.txt", "new candidate")
+	if verify() != 2 {
+		t.Fatal("changed candidate accepted")
+	}
+	write("candidate.txt", "candidate")
+	body = "different service"
+	if verify() != 2 {
+		t.Fatal("changed runtime accepted")
+	}
+	body = "service identity"
+	report := filepath.Join(out, "parity-report.md")
+	f, err := os.OpenFile(report, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.WriteString("modified")
+	f.Close()
+	if verify() != 2 {
+		t.Fatal("changed report accepted")
+	}
+}

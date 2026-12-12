@@ -8,6 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/mate1983/paritygate/internal/capture"
+	"github.com/mate1983/paritygate/internal/manifest"
 )
 
 func writeFile(t *testing.T, path, content string) {
@@ -115,7 +118,7 @@ func TestServe(t *testing.T) {
 	if err := json.Unmarshal(resps[1].Result, &list); err != nil {
 		t.Fatal(err)
 	}
-	if len(list.Tools) != 3 {
+	if len(list.Tools) != 4 {
 		t.Fatalf("tools = %+v", list.Tools)
 	}
 
@@ -159,7 +162,7 @@ func TestServe(t *testing.T) {
 	if err := json.Unmarshal(compareResult.StructuredContent, &compareReport); err != nil {
 		t.Fatal(err)
 	}
-	if compareReport.Exit != 1 || len(compareReport.Units[0].Cases) != 1 || compareReport.Units[0].Cases[0].ID != "no" {
+	if compareReport.Exit != 1 || len(compareReport.Units) != 2 || len(compareReport.Units[1].Cases) != 1 || compareReport.Units[1].Cases[0].ID != "no" {
 		t.Fatalf("compare = %+v", compareReport)
 	}
 
@@ -169,6 +172,94 @@ func TestServe(t *testing.T) {
 
 	if _, err := os.Stat(filepath.Join(dir, ".parity")); !os.IsNotExist(err) {
 		t.Fatalf("MCP wrote project state: %v", err)
+	}
+}
+
+func TestLedgerToolIsReadOnlyAndUnrun(t *testing.T) {
+	dir := newProject(t)
+	s := &server{root: dir, config: "parity.yaml"}
+	result, rpcErr := s.ledgerTool()
+	if rpcErr != nil {
+		t.Fatalf("ledger error: %+v", rpcErr)
+	}
+	response := result.(map[string]any)
+	text := response["content"].([]map[string]any)[0]["text"].(string)
+	if !strings.Contains(text, `"status": "NOT_RUN"`) {
+		t.Fatalf("ledger did not mark unrun units: %s", text)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".parity")); !os.IsNotExist(err) {
+		t.Fatalf("ledger wrote local state: %v", err)
+	}
+}
+
+func TestCompareCaseRetainsFailedPrerequisite(t *testing.T) {
+	dir := newProject(t)
+	writeFile(t, filepath.Join(dir, "cases/pass.jsonl"),
+		`{"id":"ok","baseline":{"argv":["printf","old"]},"candidate":{"argv":["printf","new"]}}`)
+	s := &server{root: dir, config: "parity.yaml"}
+	result, rpcErr := s.compareTool(json.RawMessage(`{"unit":"diff","case":"no"}`))
+	if rpcErr != nil {
+		t.Fatalf("compare error: %+v", rpcErr)
+	}
+	response := result.(map[string]any)
+	report := response["structuredContent"].(gateReport)
+	if report.Exit != 2 || len(report.Units) != 2 || report.Units[0].Status != "DIFF" || report.Units[1].Status != "BLOCKED" || response["isError"] != true {
+		t.Fatalf("prerequisite failure was hidden: %+v", report)
+	}
+}
+
+func TestCompareCaseDoesNotExecuteOtherCases(t *testing.T) {
+	dir := newProject(t)
+	writeFile(t, filepath.Join(dir, "cases/diff.jsonl"),
+		`{"id":"no","baseline":{"argv":["printf","ok"]},"candidate":{"argv":["printf","no"]}}`+"\n"+
+			`{"id":"other","baseline":{"argv":["sh","-c","touch other-ran"]},"candidate":{"argv":["printf","ok"]}}`+"\n")
+	s := &server{root: dir, config: "parity.yaml"}
+	result, rpcErr := s.compareTool(json.RawMessage(`{"unit":"diff","case":"no"}`))
+	if rpcErr != nil {
+		t.Fatalf("compare error: %+v", rpcErr)
+	}
+	report := result.(map[string]any)["structuredContent"].(gateReport)
+	if report.Exit != 1 {
+		t.Fatalf("selected case should differ: %+v", report)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "other-ran")); !os.IsNotExist(err) {
+		t.Fatalf("unselected case was executed: %v", err)
+	}
+}
+
+func TestCompareSingleCaseOfflineUsesCaptureOnly(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "parity.yaml"), "version: 1\nunits:\n  - id: u\n    cases: cases/u.jsonl\n")
+	writeFile(t, filepath.Join(dir, "cases/u.jsonl"),
+		`{"id":"one","baseline":{"argv":["sh","-c","touch baseline-ran; printf ok"]},"candidate":{"argv":["printf","ok"]}}`+"\n"+
+			`{"id":"two","baseline":{"argv":["printf","ok"]},"candidate":{"argv":["sh","-c","touch other-ran; printf ok"]}}`+"\n")
+	m, _, err := manifest.Load(dir, "parity.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	units, err := m.Select(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := capture.Run(dir, units); got.Exit != 0 {
+		t.Fatalf("capture failed: %+v", got)
+	}
+	if err := os.Remove(filepath.Join(dir, "baseline-ran")); err != nil {
+		t.Fatal(err)
+	}
+	s := &server{root: dir, config: "parity.yaml"}
+	result, rpcErr := s.compareTool(json.RawMessage(`{"unit":"u","case":"one","offline":true}`))
+	if rpcErr != nil {
+		t.Fatalf("compare error: %+v", rpcErr)
+	}
+	report := result.(map[string]any)["structuredContent"].(gateReport)
+	if report.Exit != 0 || len(report.Units[0].Cases) != 1 || report.Units[0].Cases[0].ID != "one" {
+		t.Fatalf("offline comparison: %+v", report)
+	}
+	for _, name := range []string{"baseline-ran", "other-ran"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("unexpected command ran (%s): %v", name, err)
+		}
 	}
 }
 

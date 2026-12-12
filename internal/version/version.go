@@ -3,4 +3,4 @@ package version
 
 // Number is the semantic version reported by parity version and MCP
 // initialize.
-const Number = "0.2.0"
+const Number = "0.3.0-dev"

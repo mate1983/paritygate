@@ -7,10 +7,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/mate1983/paritygate/internal/identifier"
 )
 
 // Modes understood by the gate.
@@ -18,8 +21,15 @@ const (
 	ModeExec  = "exec"
 	ModeJSON  = "json"
 	ModeFrame = "frame"
+	ModeImage = "image"
 	ModeHTTP  = "http"
 )
+
+// MaxStdin limits file-backed command input; oversized fixtures fail closed.
+const MaxStdin = 32 << 20
+
+// MaxTimeoutMS is the largest millisecond count representable by time.Duration.
+const MaxTimeoutMS = int64((1<<63 - 1) / 1_000_000)
 
 // HTTPRequest describes a request sent to one side of an http case.
 type HTTPRequest struct {
@@ -40,7 +50,7 @@ type Side struct {
 // Case is one recorded input that both sides must agree on.
 type Case struct {
 	ID string `json:"id"`
-	// Compare selects the comparator: exec (default), json, frame or http.
+	// Compare selects the comparator: exec (default), json, frame, image or http.
 	Compare string `json:"compare,omitempty"`
 	// Stdin variants feed the same bytes to both commands. At most one may be set.
 	Stdin       string `json:"stdin,omitempty"`
@@ -48,13 +58,21 @@ type Case struct {
 	StdinHex    string `json:"stdin_hex,omitempty"`
 	StdinBase64 string `json:"stdin_base64,omitempty"`
 	TimeoutMS   int    `json:"timeout_ms,omitempty"`
+	// RequireExitZero makes failed command adapters execution errors.
+	RequireExitZero    bool   `json:"require_exit_zero,omitempty"`
+	AllowNonzeroReason string `json:"allow_nonzero_reason,omitempty"`
 	// Inputs are files fingerprinted as evidence for this case.
 	Inputs []string `json:"inputs,omitempty"`
+	// CandidateInputs are checked for stability during a gate, not stored in
+	// the baseline capture. A changed candidate is allowed between gate runs.
+	CandidateInputs []string `json:"candidate_inputs,omitempty"`
 	// IgnorePaths skips JSON paths during json/http comparison. A trailing *
 	// matches a prefix, for example "$.data.serverTime" or "$.data.trace*".
 	IgnorePaths []string `json:"ignore_paths,omitempty"`
 	// SortArrays compares arrays as multisets, which hides incidental row order.
 	SortArrays bool `json:"sort_arrays,omitempty"`
+	// SortPaths selects arrays that may be compared without regard to order.
+	SortPaths []string `json:"sort_paths,omitempty"`
 	// CompareHeaders lists HTTP headers to compare (case-insensitive).
 	CompareHeaders []string `json:"compare_headers,omitempty"`
 
@@ -95,8 +113,13 @@ func Load(root, rel string) ([]Case, error) {
 			continue
 		}
 		var c Case
-		if err := json.Unmarshal([]byte(text), &c); err != nil {
+		dec := json.NewDecoder(strings.NewReader(text))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&c); err != nil {
 			return nil, fmt.Errorf("%s:%d: %w", path, line, err)
+		}
+		if err := dec.Decode(new(any)); err != io.EOF {
+			return nil, fmt.Errorf("%s:%d: trailing JSON data", path, line)
 		}
 		if err := c.validate(); err != nil {
 			return nil, fmt.Errorf("%s:%d: %w", path, line, err)
@@ -117,27 +140,38 @@ func Load(root, rel string) ([]Case, error) {
 }
 
 func (c Case) validate() error {
-	if c.ID == "" {
-		return fmt.Errorf("case id is required")
+	if !identifier.Valid(c.ID) {
+		return fmt.Errorf("case id must contain only letters, digits, dot, dash or underscore")
 	}
 	switch c.Compare {
-	case "", ModeExec, ModeJSON, ModeFrame, ModeHTTP:
+	case "", ModeExec, ModeJSON, ModeFrame, ModeImage, ModeHTTP:
 	default:
 		return fmt.Errorf("case %q: unknown compare mode %q", c.ID, c.Compare)
 	}
-	if c.TimeoutMS < 0 {
-		return fmt.Errorf("case %q: timeout_ms must be >= 0", c.ID)
+	if c.TimeoutMS < 0 || int64(c.TimeoutMS) > MaxTimeoutMS {
+		return fmt.Errorf("case %q: timeout_ms must be between 0 and %d", c.ID, MaxTimeoutMS)
 	}
 	if n := c.stdinSources(); n > 1 {
 		return fmt.Errorf("case %q: set only one of stdin, stdin_file, stdin_hex, stdin_base64", c.ID)
 	}
-	for _, p := range c.IgnorePaths {
-		if strings.TrimSpace(p) == "" {
-			return fmt.Errorf("case %q: ignore_paths entries must not be empty", c.ID)
+	for name, paths := range map[string][]string{"ignore_paths": c.IgnorePaths, "sort_paths": c.SortPaths} {
+		for _, p := range paths {
+			if !strings.HasPrefix(p, "$") || strings.Count(p, "*") > 1 || (strings.Contains(p, "*") && !strings.HasSuffix(p, "*")) {
+				return fmt.Errorf("case %q: invalid %s path", c.ID, name)
+			}
 		}
 	}
 
+	if len(c.AllowNonzeroReason) > 500 || (c.AllowNonzeroReason != "" && strings.TrimSpace(c.AllowNonzeroReason) == "") || (c.RequireExitZero && c.AllowNonzeroReason != "") {
+		return fmt.Errorf("case %q: invalid nonzero exit policy", c.ID)
+	}
+	if c.Mode() == ModeHTTP && c.AllowNonzeroReason != "" {
+		return fmt.Errorf("case %q: nonzero exit policy applies only to commands", c.ID)
+	}
 	if c.Mode() == ModeHTTP {
+		if c.RequireExitZero {
+			return fmt.Errorf("case %q: require_exit_zero applies only to commands", c.ID)
+		}
 		if c.Baseline.HTTP == nil || c.Candidate.HTTP == nil {
 			return fmt.Errorf("case %q: http mode requires baseline.http and candidate.http", c.ID)
 		}
@@ -186,9 +220,24 @@ func (c Case) StdinBytes(root string) ([]byte, error) {
 		if !filepath.IsAbs(path) {
 			path = filepath.Join(root, path)
 		}
-		data, err := os.ReadFile(path)
+		info, err := os.Stat(path)
 		if err != nil {
 			return nil, fmt.Errorf("stdin_file: %w", err)
+		}
+		if !info.Mode().IsRegular() || info.Size() > MaxStdin {
+			return nil, fmt.Errorf("stdin_file must be a regular file of at most %d bytes", MaxStdin)
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, fmt.Errorf("stdin_file: %w", err)
+		}
+		defer f.Close()
+		data, err := io.ReadAll(io.LimitReader(f, MaxStdin+1))
+		if err != nil {
+			return nil, fmt.Errorf("stdin_file: %w", err)
+		}
+		if len(data) > MaxStdin {
+			return nil, fmt.Errorf("stdin_file exceeds %d-byte limit", MaxStdin)
 		}
 		return data, nil
 	case c.StdinHex != "":

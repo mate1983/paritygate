@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +17,30 @@ import (
 
 // DefaultTimeout applies when a case does not set timeout_ms.
 const DefaultTimeout = 30 * time.Second
+
+// MaxOutput limits each captured command stream independently.
+const MaxOutput = 32 << 20
+
+var errOutputLimit = errors.New("command output limit exceeded")
+
+type limitedBuffer struct {
+	buffer   bytes.Buffer
+	exceeded bool
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	remaining := MaxOutput - b.buffer.Len()
+	if len(p) > remaining {
+		b.exceeded = true
+		if remaining > 0 {
+			_, _ = b.buffer.Write(p[:remaining])
+		}
+		return remaining, errOutputLimit
+	}
+	return b.buffer.Write(p)
+}
+
+func (b *limitedBuffer) Bytes() []byte { return b.buffer.Bytes() }
 
 // Result is the captured outcome of one command.
 type Result struct {
@@ -36,30 +61,51 @@ func Execute(root string, side casefile.Side, stdin []byte, timeout time.Duratio
 		defer cancel()
 	}
 
+	base, err := filepath.Abs(root)
+	if err != nil {
+		return Result{ExitCode: -1, Err: err}
+	}
+	if side.Dir != "" {
+		if filepath.IsAbs(side.Dir) {
+			base = side.Dir
+		} else {
+			base = filepath.Join(base, side.Dir)
+		}
+	}
 	argv := append([]string(nil), side.Argv...)
-	if strings.Contains(argv[0], "/") {
+	if strings.ContainsAny(argv[0], `/\`) {
 		if !filepath.IsAbs(argv[0]) {
-			argv[0] = filepath.Join(root, argv[0])
+			argv[0] = filepath.Join(base, argv[0])
 		}
 	}
 
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Dir = root
-	if side.Dir != "" {
-		cmd.Dir = filepath.Join(root, side.Dir)
-	}
+	configureProcess(cmd)
+	cmd.Dir = base
 	cmd.Env = append(os.Environ(), side.Env...)
 	if len(stdin) > 0 {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
 
-	var stdout, stderr bytes.Buffer
+	var stdout, stderr limitedBuffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
-	err := cmd.Run()
+	err = cmd.Run()
 	res := Result{Stdout: stdout.Bytes(), Stderr: stderr.Bytes()}
+	if stdout.exceeded || stderr.exceeded {
+		res.ExitCode = -1
+		res.Err = fmt.Errorf("command output exceeds %d-byte stream limit", MaxOutput)
+		return res
+	}
 	if err == nil {
+		return res
+	}
+	// A process killed by CommandContext commonly returns *exec.ExitError.
+	// Check the context first so two timed-out processes cannot compare equal.
+	if ctx.Err() == context.DeadlineExceeded {
+		res.ExitCode = -1
+		res.Err = errors.New("timed out")
 		return res
 	}
 	var exitErr *exec.ExitError
@@ -68,10 +114,6 @@ func Execute(root string, side casefile.Side, stdin []byte, timeout time.Duratio
 		return res
 	}
 	res.ExitCode = -1
-	if ctx.Err() == context.DeadlineExceeded {
-		res.Err = errors.New("timed out")
-		return res
-	}
 	res.Err = err
 	return res
 }

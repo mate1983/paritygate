@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/mate1983/paritygate/internal/fetch"
@@ -48,11 +49,11 @@ func TestKindMismatch(t *testing.T) {
 
 func TestSaveLoad(t *testing.T) {
 	root := t.TempDir()
-	cap := &Capture{Version: Version, Unit: "unit/one", Cases: map[string]CaseCapture{"c": FromExec(run.Result{Stdout: []byte("x")})}}
+	cap := &Capture{Version: Version, Unit: "unit-one", Cases: map[string]CaseCapture{"c": FromExec(run.Result{Stdout: []byte("x")})}}
 	if err := Save(root, cap); err != nil {
 		t.Fatal(err)
 	}
-	got, err := Load(root, "unit/one")
+	got, err := Load(root, "unit-one")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +63,58 @@ func TestSaveLoad(t *testing.T) {
 	if _, err := Load(root, "missing"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("err = %v, want not exist", err)
 	}
-	if _, err := os.Stat(filepath.Join(root, ".parity", "captured", "unit_one.json")); err != nil {
+	if _, err := os.Stat(filepath.Join(root, ".parity", "captured", "unit-one.json")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCaptureFilesArePrivate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix file mode semantics")
+	}
+	root := t.TempDir()
+	cap := &Capture{Version: Version, Unit: "private", Cases: map[string]CaseCapture{"c": FromExec(run.Result{Stdout: []byte("fixture")})}}
+	if err := Save(root, cap); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{".parity", ".parity/captured", ".parity/captured/private.json"} {
+		info, err := os.Stat(filepath.Join(root, rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm()&0o077 != 0 {
+			t.Fatalf("%s is accessible to group or others: %o", rel, info.Mode().Perm())
+		}
+	}
+}
+
+func TestCaptureRejectsMismatchedOrUnsafeUnit(t *testing.T) {
+	root := t.TempDir()
+	if err := Save(root, &Capture{Version: Version, Unit: "unit/one"}); err == nil {
+		t.Fatal("unsafe unit id accepted")
+	}
+	cap := &Capture{Version: Version, Unit: "one", Cases: map[string]CaseCapture{}}
+	if err := Save(root, cap); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(Path(root, "one"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(Path(root, "two"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(root, "two"); err == nil {
+		t.Fatal("capture with another unit id was accepted")
+	}
+}
+
+func TestOldCaptureMustBeRecordedAgain(t *testing.T) {
+	root := t.TempDir()
+	if err := Save(root, &Capture{Version: 1, Unit: "old", Cases: map[string]CaseCapture{}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(root, "old"); err == nil {
+		t.Fatal("version 1 capture was accepted without the baseline fingerprints")
 	}
 }

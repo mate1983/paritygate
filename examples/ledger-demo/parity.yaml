@@ -1,0 +1,25 @@
+version: 1
+units:
+  - id: telemetry-value
+    title: Synthetic telemetry value projection
+    component: device-gateway
+    sources:
+      - repository: example-legacy
+        revision: fixture-v1
+        paths: [legacy.sh]
+    targets:
+      - repository: example-rewrite
+        revision: fixture-v1
+        paths: [candidate.sh]
+    cases: cases/telemetry.jsonl
+    evidence: [synthetic-fixture]
+  - id: device-history
+    title: Device history API
+    component: business-platform
+    deps: [telemetry-value]
+    scope: pending
+    reason: The old contract and deployment version have not been verified.
+  - id: legacy-admin
+    title: Legacy administration demo
+    scope: excluded
+    reason: Outside this example's migration scope.

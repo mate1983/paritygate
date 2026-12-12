@@ -45,6 +45,41 @@ units:
 	return dir
 }
 
+func copyExample(t *testing.T, name string) string {
+	t.Helper()
+	src := filepath.Join("..", "..", "examples", name)
+	dst := t.TempDir()
+	err := filepath.WalkDir(src, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() && entry.Name() == ".parity" {
+			return filepath.SkipDir
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if entry.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, data, info.Mode().Perm())
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dst
+}
+
 func TestExitCodes(t *testing.T) {
 	dir := newProject(t)
 	m, _, err := manifest.Load(dir, "parity.yaml")
@@ -105,7 +140,7 @@ units:
 }
 
 func TestExamples(t *testing.T) {
-	root := filepath.Join("..", "..", "examples", "exec-demo")
+	root := copyExample(t, "exec-demo")
 	m, _, err := manifest.Load(root, "parity.yaml")
 	if err != nil {
 		t.Fatal(err)
@@ -130,7 +165,7 @@ func TestExamples(t *testing.T) {
 }
 
 func TestFrameExample(t *testing.T) {
-	root := filepath.Join("..", "..", "examples", "frame-demo")
+	root := copyExample(t, "frame-demo")
 	m, _, err := manifest.Load(root, "parity.yaml")
 	if err != nil {
 		t.Fatal(err)
@@ -151,6 +186,26 @@ func TestFrameExample(t *testing.T) {
 		if got := Run(root, selected, Options{}).Exit; got != tc.want {
 			t.Fatalf("unit %s: exit = %d, want %d", tc.unit, got, tc.want)
 		}
+	}
+}
+
+func TestLedgerExamplePreservesUnresolvedScope(t *testing.T) {
+	root := copyExample(t, "ledger-demo")
+	m, _, err := manifest.Load(root, "parity.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, err := m.Select([]string{"telemetry-value"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	all, err := m.Select(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := Run(root, selected, Options{RequireProvenance: true, AllUnits: all})
+	if got.Exit != ExitPass || len(got.Units) != 3 || got.Units[0].Status() != "PASS" || got.Units[1].Status() != "PENDING_SCOPE" || got.Units[2].Status() != "EXCLUDED" {
+		t.Fatalf("ledger example = %+v", got)
 	}
 }
 
@@ -286,7 +341,7 @@ units:
 	}
 
 	writeFile(t, casesPath,
-		`{"id":"c","baseline":{"argv":["/nonexistent/legacy"]},"candidate":{"argv":["sh","-c","printf no"]}}`)
+		`{"id":"c","baseline":{"argv":["sh","-c","touch baseline-ran; printf ok"]},"candidate":{"argv":["sh","-c","printf no"]}}`)
 	if got := Run(dir, selected, Options{Offline: true}).Exit; got != ExitMismatch {
 		t.Fatalf("offline with changed candidate = %d, want mismatch", got)
 	}

@@ -11,11 +11,13 @@ import (
 	"time"
 
 	"github.com/mate1983/paritygate/internal/fetch"
+	"github.com/mate1983/paritygate/internal/identifier"
+	"github.com/mate1983/paritygate/internal/privatefile"
 	"github.com/mate1983/paritygate/internal/run"
 )
 
 // Version is the on-disk capture format version.
-const Version = 1
+const Version = 2
 
 // Capture is one unit's recorded baselines, keyed by case id.
 type Capture struct {
@@ -46,6 +48,9 @@ func Path(root, unitID string) string {
 // Load reads a unit capture. A missing file is reported as an error wrapping
 // os.ErrNotExist.
 func Load(root, unitID string) (*Capture, error) {
+	if !identifier.Valid(unitID) {
+		return nil, fmt.Errorf("invalid unit id")
+	}
 	data, err := os.ReadFile(Path(root, unitID))
 	if err != nil {
 		return nil, err
@@ -55,22 +60,24 @@ func Load(root, unitID string) (*Capture, error) {
 		return nil, fmt.Errorf("parse capture for %s: %w", unitID, err)
 	}
 	if c.Version != Version {
-		return nil, fmt.Errorf("capture for %s has version %d, want %d", unitID, c.Version, Version)
+		return nil, fmt.Errorf("capture for %s has version %d, want %d; capture the baseline again", unitID, c.Version, Version)
+	}
+	if c.Unit != unitID {
+		return nil, fmt.Errorf("capture unit does not match requested unit; capture the baseline again")
 	}
 	return &c, nil
 }
 
 // Save writes a unit capture.
 func Save(root string, c *Capture) error {
-	path := Path(root, c.Unit)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return fmt.Errorf("create capture dir: %w", err)
+	if c == nil || !identifier.Valid(c.Unit) {
+		return fmt.Errorf("invalid capture unit id")
 	}
 	data, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
+	if err := privatefile.Write(root, "captured", safeName(c.Unit)+".json", append(data, '\n')); err != nil {
 		return fmt.Errorf("write capture for %s: %w", c.Unit, err)
 	}
 	return nil

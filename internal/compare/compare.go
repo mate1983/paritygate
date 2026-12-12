@@ -1,8 +1,7 @@
 // Package compare diffs a baseline result against a candidate result.
 //
-// Diffs never carry stdout/stderr values: only stream names, JSON paths,
-// lengths, hashes and type names. A report can therefore be committed without
-// leaking recorded business data.
+// Diffs omit stdout/stderr values, but JSON paths and metadata can themselves
+// contain sensitive information. Review reports before sharing them.
 package compare
 
 import (
@@ -13,7 +12,9 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/mate1983/paritygate/internal/fetch"
@@ -22,7 +23,7 @@ import (
 
 // Diff is one observed difference.
 type Diff struct {
-	Kind   string `json:"kind"` // exit, stdout, stderr, json, frame, status, header, body
+	Kind   string `json:"kind"` // exit, stdout, stderr, json, frame, image, status, header, body
 	Path   string `json:"path,omitempty"`
 	Detail string `json:"detail"`
 }
@@ -39,6 +40,8 @@ type JSONOptions struct {
 	IgnorePaths []string
 	// SortArrays compares arrays as multisets.
 	SortArrays bool
+	// SortPaths compares only selected arrays as multisets.
+	SortPaths []string
 }
 
 // HTTPOptions tunes HTTP comparison.
@@ -113,7 +116,7 @@ func JSONWith(baseline, candidate run.Result, opt JSONOptions) Outcome {
 	case cerr != nil:
 		diffs = append(diffs, Diff{Kind: "json", Detail: "candidate stdout is not valid JSON"})
 	default:
-		diffs = append(diffs, diffValue("$", normalize(bv, opt.SortArrays), normalize(cv, opt.SortArrays), opt)...)
+		diffs = append(diffs, diffValue("$", normalize(bv, "$", opt), normalize(cv, "$", opt), opt)...)
 	}
 	return Outcome{OK: len(diffs) == 0, Diffs: diffs}
 }
@@ -126,9 +129,9 @@ func HTTP(baseline, candidate fetch.Response, opt HTTPOptions) Outcome {
 		diffs = append(diffs, Diff{Kind: "status", Detail: fmt.Sprintf("%d != %d", baseline.Status, candidate.Status)})
 	}
 	for _, name := range opt.CompareHeaders {
-		bv := strings.Join(baseline.Header.Values(name), ", ")
-		cv := strings.Join(candidate.Header.Values(name), ", ")
-		if bv != cv {
+		bv := baseline.Header.Values(name)
+		cv := candidate.Header.Values(name)
+		if !slices.Equal(bv, cv) {
 			diffs = append(diffs, Diff{Kind: "header", Path: strings.ToLower(name), Detail: "header differs"})
 		}
 	}
@@ -136,7 +139,7 @@ func HTTP(baseline, candidate fetch.Response, opt HTTPOptions) Outcome {
 	bv, berr := decodeJSON(baseline.Body)
 	cv, cerr := decodeJSON(candidate.Body)
 	if berr == nil && cerr == nil {
-		diffs = append(diffs, diffValue("$", normalize(bv, opt.SortArrays), normalize(cv, opt.SortArrays), opt.JSONOptions)...)
+		diffs = append(diffs, diffValue("$", normalize(bv, "$", opt.JSONOptions), normalize(cv, "$", opt.JSONOptions), opt.JSONOptions)...)
 	} else if !bytes.Equal(baseline.Body, candidate.Body) {
 		diffs = append(diffs, streamDiff("body", baseline.Body, candidate.Body))
 	}
@@ -169,8 +172,8 @@ func shortHash(b []byte) string {
 func decodeJSON(data []byte) (any, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
-	var v any
-	if err := dec.Decode(&v); err != nil {
+	v, err := readJSONValue(dec)
+	if err != nil {
 		return nil, err
 	}
 	var extra any
@@ -180,21 +183,81 @@ func decodeJSON(data []byte) (any, error) {
 	return v, nil
 }
 
+// readJSONValue preserves object-key uniqueness. The standard map decoder
+// silently keeps the last duplicate value, which can hide a real difference.
+func readJSONValue(dec *json.Decoder) (any, error) {
+	token, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	delim, ok := token.(json.Delim)
+	if !ok {
+		return token, nil
+	}
+	switch delim {
+	case '{':
+		object := make(map[string]any)
+		for dec.More() {
+			keyToken, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			key, ok := keyToken.(string)
+			if !ok {
+				return nil, fmt.Errorf("invalid JSON object key")
+			}
+			if _, duplicate := object[key]; duplicate {
+				return nil, fmt.Errorf("duplicate JSON object key")
+			}
+			value, err := readJSONValue(dec)
+			if err != nil {
+				return nil, err
+			}
+			object[key] = value
+		}
+		if _, err := dec.Token(); err != nil {
+			return nil, err
+		}
+		return object, nil
+	case '[':
+		array := make([]any, 0)
+		for dec.More() {
+			value, err := readJSONValue(dec)
+			if err != nil {
+				return nil, err
+			}
+			array = append(array, value)
+		}
+		if _, err := dec.Token(); err != nil {
+			return nil, err
+		}
+		return array, nil
+	default:
+		return nil, fmt.Errorf("unexpected JSON delimiter")
+	}
+}
+
 // normalize rebuilds the value so sorting does not mutate shared data.
-func normalize(v any, sortArrays bool) any {
+func normalize(v any, path string, opt JSONOptions) any {
 	switch t := v.(type) {
 	case map[string]any:
 		out := make(map[string]any, len(t))
 		for k, x := range t {
-			out[k] = normalize(x, sortArrays)
+			child := childPath(path, k)
+			if !ignored(child, opt.IgnorePaths) {
+				out[k] = normalize(x, child, opt)
+			}
 		}
 		return out
 	case []any:
-		out := make([]any, len(t))
+		out := make([]any, 0, len(t))
 		for i, x := range t {
-			out[i] = normalize(x, sortArrays)
+			child := fmt.Sprintf("%s[%d]", path, i)
+			if !ignored(child, opt.IgnorePaths) {
+				out = append(out, normalize(x, child, opt))
+			}
 		}
-		if sortArrays {
+		if opt.SortArrays || ignored(path, opt.SortPaths) {
 			sort.SliceStable(out, func(i, j int) bool {
 				return canonical(out[i]) < canonical(out[j])
 			})
@@ -205,12 +268,60 @@ func normalize(v any, sortArrays bool) any {
 	}
 }
 
-func canonical(v any) string {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return fmt.Sprintf("%v", v)
+// childPath keeps a literal dotted key distinct from nested object members.
+func childPath(parent, key string) string {
+	simple := key != ""
+	for i, r := range key {
+		letter := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r == '_'
+		digit := r >= '0' && r <= '9'
+		if !letter && (i == 0 || !digit) {
+			simple = false
+			break
+		}
 	}
-	return string(b)
+	if simple {
+		return parent + "." + key
+	}
+	return parent + "[" + strconv.Quote(key) + "]"
+}
+
+func canonical(v any) string {
+	// Include type tags so distinct JSON types cannot collide. Normalize
+	// numbers by value so 1.0 and 1e0 sort as the same multiset element.
+	switch t := v.(type) {
+	case nil:
+		return "n"
+	case bool:
+		return "b" + strconv.FormatBool(t)
+	case string:
+		return "s" + strconv.Quote(t)
+	case json.Number:
+		if n, ok := numberKey(string(t)); ok {
+			return "d" + n
+		}
+		return "d!" + string(t)
+	case []any:
+		parts := make([]string, len(t))
+		for i, x := range t {
+			parts[i] = canonical(x)
+		}
+		b, _ := json.Marshal(parts)
+		return "a" + string(b)
+	case map[string]any:
+		keys := make([]string, 0, len(t))
+		for k := range t {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys)*2)
+		for _, k := range keys {
+			parts = append(parts, k, canonical(t[k]))
+		}
+		b, _ := json.Marshal(parts)
+		return "o" + string(b)
+	default:
+		return fmt.Sprintf("?%v", v)
+	}
 }
 
 func ignored(path string, patterns []string) bool {
@@ -226,7 +337,9 @@ func ignored(path string, patterns []string) bool {
 }
 
 func diffValue(path string, baseline, candidate any, opt JSONOptions) []Diff {
-	if ignored(path, opt.IgnorePaths) {
+	// Child ignores are applied before sorting in normalize. Applying an
+	// indexed path again after sorting could hide a different element.
+	if path == "$" && ignored(path, opt.IgnorePaths) {
 		return nil
 	}
 	switch bv := baseline.(type) {
@@ -249,15 +362,16 @@ func diffValue(path string, baseline, candidate any, opt JSONOptions) []Diff {
 		sort.Strings(sorted)
 		var out []Diff
 		for _, k := range sorted {
+			child := childPath(path, k)
 			a, aok := bv[k]
 			b, bok := cv[k]
 			switch {
 			case aok && !bok:
-				out = append(out, Diff{Kind: "json", Path: path + "." + k, Detail: "missing on candidate"})
+				out = append(out, Diff{Kind: "json", Path: child, Detail: "missing on candidate"})
 			case !aok && bok:
-				out = append(out, Diff{Kind: "json", Path: path + "." + k, Detail: "missing on baseline"})
+				out = append(out, Diff{Kind: "json", Path: child, Detail: "missing on baseline"})
 			default:
-				out = append(out, diffValue(path+"."+k, a, b, opt)...)
+				out = append(out, diffValue(child, a, b, opt)...)
 			}
 		}
 		return out
@@ -318,10 +432,42 @@ func typeName(v any) string {
 }
 
 func numberEqual(a, b string) bool {
-	ra, okA := new(big.Rat).SetString(a)
-	rb, okB := new(big.Rat).SetString(b)
+	ra, okA := numberKey(a)
+	rb, okB := numberKey(b)
 	if okA && okB {
-		return ra.Cmp(rb) == 0
+		return ra == rb
 	}
 	return a == b
+}
+
+// numberKey represents the exact decimal value without expanding exponents.
+// This avoids allocating an integer with, for example, a billion zeroes for
+// a small JSON token such as 1e1000000000.
+func numberKey(s string) (string, bool) {
+	negative := strings.HasPrefix(s, "-")
+	s = strings.TrimPrefix(s, "-")
+	exponent := new(big.Int)
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		if _, ok := exponent.SetString(s[i+1:], 10); !ok {
+			return "", false
+		}
+		s = s[:i]
+	}
+	fraction := 0
+	if i := strings.IndexByte(s, '.'); i >= 0 {
+		fraction = len(s) - i - 1
+		s = s[:i] + s[i+1:]
+	}
+	s = strings.TrimLeft(s, "0")
+	if s == "" {
+		return "0", true
+	}
+	withoutTrailing := strings.TrimRight(s, "0")
+	adjustment := int64(len(s) - len(withoutTrailing) - fraction)
+	exponent.Add(exponent, big.NewInt(adjustment))
+	sign := "+"
+	if negative {
+		sign = "-"
+	}
+	return sign + withoutTrailing + "e" + exponent.String(), true
 }

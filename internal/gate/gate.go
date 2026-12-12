@@ -3,10 +3,13 @@
 package gate
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/mate1983/paritygate/internal/casefile"
 	"github.com/mate1983/paritygate/internal/compare"
@@ -26,26 +29,44 @@ const (
 
 // Options controls one gate run.
 type Options struct {
+	// Full rejects excluded units as well as pending, blocked and missing cases.
+	Full bool
+	// VerifyRuntime checks declared runtime probes before and after execution.
+	VerifyRuntime   func() error
+	RuntimeDigest   string
 	RefreshEvidence bool
 	WriteReport     bool
+	// RequireProvenance requires explicit source and target repositories,
+	// revisions and paths. Declarations still need independent verification.
+	RequireProvenance bool
+	// AllUnits adds unselected units to a report as NOT_RUN, without changing
+	// the selected run's exit status.
+	AllUnits []manifest.Unit
 	// Offline compares the candidate against captured baselines instead of
 	// executing the baseline side.
 	Offline bool
-	// NoEvidenceWrite keeps the run free of project writes. The MCP server
-	// uses it so tools never mutate the workspace.
+	// NoEvidenceWrite disables the gate's evidence writes. Configured commands
+	// and HTTP requests may still have side effects.
 	NoEvidenceWrite bool
+	// CaseUnit and CaseID restrict only that unit; prerequisites still run all
+	// their cases. Intended for interactive comparison without evidence writes.
+	CaseUnit string
+	CaseID   string
 }
 
 // CaseResult is the outcome of one case.
 type CaseResult struct {
-	Case  casefile.Case
-	Diffs []compare.Diff
-	Err   error
+	Case    casefile.Case
+	Diffs   []compare.Diff
+	Err     error
+	Blocked bool
 }
 
-// Status reports PASS, DIFF or ERROR.
+// Status reports PASS, DIFF, ERROR or BLOCKED.
 func (r CaseResult) Status() string {
 	switch {
+	case r.Blocked:
+		return "BLOCKED"
 	case r.Err != nil:
 		return "ERROR"
 	case len(r.Diffs) > 0:
@@ -59,13 +80,19 @@ func (r CaseResult) Status() string {
 type UnitResult struct {
 	Unit  manifest.Unit
 	Cases []CaseResult
+	State string // NOT_RUN, PENDING_SCOPE or EXCLUDED when no cases ran
 }
 
 // Status reports the worst case status in the unit.
 func (r UnitResult) Status() string {
+	if r.State != "" {
+		return r.State
+	}
 	worst := "PASS"
 	for _, c := range r.Cases {
 		switch c.Status() {
+		case "BLOCKED":
+			return "BLOCKED"
 		case "ERROR":
 			return "ERROR"
 		case "DIFF":
@@ -77,8 +104,12 @@ func (r UnitResult) Status() string {
 
 // Summary is the outcome of a whole run.
 type Summary struct {
-	Units []UnitResult
-	Exit  int
+	RuntimeStatus string
+	RuntimeDigest string
+	Units         []UnitResult
+	Exit          int
+	StartedAt     time.Time
+	CompareMode   string
 }
 
 // Totals returns case counts and how many units passed.
@@ -88,6 +119,9 @@ func (s Summary) Totals() (cases, matched, unitsPassed int) {
 			unitsPassed++
 		}
 		for _, c := range u.Cases {
+			if strings.HasPrefix(c.Case.ID, "<") {
+				continue // synthetic unit-level error, not an attempted case
+			}
 			cases++
 			if c.Status() == "PASS" {
 				matched++
@@ -99,21 +133,89 @@ func (s Summary) Totals() (cases, matched, unitsPassed int) {
 
 // Run gates units in the given order.
 func Run(root string, units []manifest.Unit, opts Options) Summary {
-	var sum Summary
-	for _, u := range units {
-		sum.Units = append(sum.Units, runUnit(root, u, opts))
+	sum := Summary{StartedAt: time.Now().UTC(), CompareMode: "live", RuntimeStatus: "NOT_CHECKED", RuntimeDigest: opts.RuntimeDigest}
+	if opts.Offline {
+		sum.CompareMode = "offline"
 	}
-
-	broken, mismatch := false, false
-	for _, u := range sum.Units {
-		for _, c := range u.Cases {
-			switch c.Status() {
-			case "ERROR":
-				broken = true
-			case "DIFF":
-				mismatch = true
+	if len(units) == 0 {
+		sum.Exit = ExitBroken
+		return sum
+	}
+	if (opts.CaseUnit == "") != (opts.CaseID == "") || (opts.CaseID != "" && !opts.NoEvidenceWrite) {
+		sum.Exit = ExitBroken
+		sum.Units = []UnitResult{{Unit: units[0], Cases: []CaseResult{{Case: casefile.Case{ID: "<selection>"}, Err: fmt.Errorf("single-case selection requires evidence writes disabled and a unit id")}}}}
+		return sum
+	}
+	if opts.VerifyRuntime != nil {
+		sum.RuntimeStatus = "FAILED"
+		if err := opts.VerifyRuntime(); err != nil {
+			sum.Exit = ExitBroken
+			for _, u := range units {
+				state := "ERROR"
+				if u.EffectiveScope() == "pending" {
+					state = "PENDING_SCOPE"
+				}
+				if u.EffectiveScope() == "excluded" {
+					state = "EXCLUDED"
+				}
+				sum.Units = append(sum.Units, UnitResult{Unit: u, State: state})
+			}
+			if opts.WriteReport {
+				if err := writeReport(root, sum); err != nil {
+					fmt.Fprintf(os.Stderr, "parity: write report: %v\n", err)
+				}
+			}
+			return sum
+		}
+	}
+	status := make(map[string]string, len(units))
+	for _, u := range units {
+		if u.EffectiveScope() != "included" {
+			state := "PENDING_SCOPE"
+			if u.EffectiveScope() == "excluded" {
+				state = "EXCLUDED"
+			}
+			result := UnitResult{Unit: u, State: state}
+			sum.Units = append(sum.Units, result)
+			status[u.ID] = result.Status()
+			continue
+		}
+		var blocked []string
+		for _, dep := range u.Deps {
+			if status[dep] != "PASS" {
+				blocked = append(blocked, dep)
 			}
 		}
+		var result UnitResult
+		if len(blocked) > 0 {
+			result = UnitResult{Unit: u, Cases: []CaseResult{{
+				Case: casefile.Case{ID: "<dependency>"}, Blocked: true,
+				Err: fmt.Errorf("prerequisites did not pass: %s", strings.Join(blocked, ", ")),
+			}}}
+		} else {
+			result = runUnit(root, u, opts)
+		}
+		sum.Units = append(sum.Units, result)
+		status[u.ID] = result.Status()
+	}
+
+	broken, mismatch, executed := false, false, false
+	for _, u := range sum.Units {
+		switch u.Status() {
+		case "PASS":
+			executed = true
+		case "DIFF":
+			executed, mismatch = true, true
+		case "ERROR", "BLOCKED", "NOT_RUN", "PENDING_SCOPE":
+			broken = true
+		case "EXCLUDED":
+			if opts.Full {
+				broken = true
+			}
+		}
+	}
+	if !executed && !broken {
+		broken = true
 	}
 	switch {
 	case broken:
@@ -122,6 +224,42 @@ func Run(root string, units []manifest.Unit, opts Options) Summary {
 		sum.Exit = ExitMismatch
 	default:
 		sum.Exit = ExitPass
+	}
+
+	if opts.AllUnits != nil {
+		byID := make(map[string]UnitResult, len(sum.Units))
+		for _, result := range sum.Units {
+			byID[result.Unit.ID] = result
+		}
+		all := make([]UnitResult, 0, len(opts.AllUnits))
+		for _, u := range opts.AllUnits {
+			if result, ok := byID[u.ID]; ok {
+				all = append(all, result)
+				continue
+			}
+			state := "NOT_RUN"
+			if u.EffectiveScope() == "pending" {
+				state = "PENDING_SCOPE"
+			} else if u.EffectiveScope() == "excluded" {
+				state = "EXCLUDED"
+			}
+			all = append(all, UnitResult{Unit: u, State: state})
+		}
+		sum.Units = all
+	}
+
+	if opts.VerifyRuntime != nil {
+		if err := opts.VerifyRuntime(); err != nil {
+			sum.RuntimeStatus = "FAILED"
+			sum.Exit = ExitBroken
+			for i := range sum.Units {
+				if sum.Units[i].Unit.EffectiveScope() == "included" && sum.Units[i].State != "NOT_RUN" {
+					sum.Units[i].State = "ERROR"
+				}
+			}
+		} else {
+			sum.RuntimeStatus = "VERIFIED"
+		}
 	}
 
 	if opts.WriteReport {
@@ -135,31 +273,90 @@ func Run(root string, units []manifest.Unit, opts Options) Summary {
 
 func runUnit(root string, u manifest.Unit, opts Options) UnitResult {
 	res := UnitResult{Unit: u}
+	if u.Cases == "" {
+		res.State = "NOT_RUN"
+		return res
+	}
+	if opts.RequireProvenance {
+		for _, group := range []struct {
+			name string
+			refs []manifest.Reference
+		}{{"source", u.Sources}, {"target", u.Targets}} {
+			if len(group.refs) == 0 {
+				res.Cases = []CaseResult{{Case: casefile.Case{ID: "<provenance>"}, Err: fmt.Errorf("%s provenance is required", group.name)}}
+				return res
+			}
+			for _, ref := range group.refs {
+				if strings.TrimSpace(ref.Repository) == "" || strings.TrimSpace(ref.Revision) == "" || len(ref.Paths) == 0 {
+					res.Cases = []CaseResult{{Case: casefile.Case{ID: "<provenance>"}, Err: fmt.Errorf("each %s needs a repository, revision and path", group.name)}}
+					return res
+				}
+				for _, path := range ref.Paths {
+					if strings.TrimSpace(path) == "" {
+						res.Cases = []CaseResult{{Case: casefile.Case{ID: "<provenance>"}, Err: fmt.Errorf("%s paths must not be empty", group.name)}}
+						return res
+					}
+				}
+			}
+		}
+	}
+	if opts.Offline && opts.RefreshEvidence {
+		res.Cases = []CaseResult{{Case: casefile.Case{ID: "<capture>"}, Err: fmt.Errorf("offline evidence cannot be refreshed; capture the baseline again")}}
+		return res
+	}
 
+	casePath := u.Cases
+	if !filepath.IsAbs(casePath) {
+		casePath = filepath.Join(root, casePath)
+	}
+	caseBytes, err := os.ReadFile(casePath)
+	if err != nil {
+		res.Cases = []CaseResult{{Case: casefile.Case{ID: "<cases>"}, Err: err}}
+		return res
+	}
 	cases, err := casefile.Load(root, u.Cases)
 	if err != nil {
 		res.Cases = []CaseResult{{Case: casefile.Case{ID: "<cases>"}, Err: err}}
 		return res
 	}
+	if opts.Full {
+		for _, c := range cases {
+			if len(c.Inputs) == 0 || len(c.CandidateInputs) == 0 {
+				res.Cases = []CaseResult{{Case: casefile.Case{ID: "<inputs>"}, Err: fmt.Errorf("full gate requires declared baseline and candidate inputs")}}
+				return res
+			}
+			if c.Mode() != casefile.ModeHTTP && !c.RequireExitZero && strings.TrimSpace(c.AllowNonzeroReason) == "" {
+				res.Cases = []CaseResult{{Case: casefile.Case{ID: "<exit-policy>"}, Err: fmt.Errorf("full gate requires an explicit adapter exit policy")}}
+				return res
+			}
+		}
+	}
+	filtered := opts.CaseID != "" && opts.CaseUnit == u.ID
+	if filtered {
+		var selected []casefile.Case
+		for _, c := range cases {
+			if c.ID == opts.CaseID {
+				selected = append(selected, c)
+			}
+		}
+		if len(selected) == 0 {
+			res.Cases = []CaseResult{{Case: casefile.Case{ID: "<cases>"}, Err: fmt.Errorf("selected case was not found")}}
+			return res
+		}
+		cases = selected
+	}
 
-	current, err := evidence.Fingerprints(root, cases)
+	current, err := evidence.Fingerprints(root, u, cases)
 	if err != nil {
 		res.Cases = []CaseResult{{Case: casefile.Case{ID: "<inputs>"}, Err: err}}
 		return res
 	}
-	stored, err := evidence.Load(root, u.ID)
+	candidateInputs, err := evidence.CandidateFingerprints(root, cases)
 	if err != nil {
-		res.Cases = []CaseResult{{Case: casefile.Case{ID: "<evidence>"}, Err: err}}
+		res.Cases = []CaseResult{{Case: casefile.Case{ID: "<candidate-inputs>"}, Err: err}}
 		return res
 	}
-
 	stale := map[string]string{}
-	if !opts.RefreshEvidence {
-		for caseID, input := range evidence.Stale(stored, current) {
-			stale[caseID] = "input " + input + " changed"
-		}
-	}
-
 	var captured *record.Capture
 	if opts.Offline {
 		captured, err = record.Load(root, u.ID)
@@ -167,18 +364,64 @@ func runUnit(root string, u manifest.Unit, opts Options) UnitResult {
 			res.Cases = []CaseResult{{Case: casefile.Case{ID: "<capture>"}, Err: fmt.Errorf("offline: %w (run parity capture)", err)}}
 			return res
 		}
+		// Compare against the fingerprints inside the capture itself. A missing
+		// or refreshed separate evidence file must never validate an old capture.
+		captureInputs := captured.Inputs
+		if filtered {
+			captureInputs = make(map[string]string)
+			prefix := opts.CaseID + "|"
+			for key, value := range captured.Inputs {
+				if strings.HasPrefix(key, prefix) {
+					captureInputs[key] = value
+				}
+			}
+		}
+		for caseID, input := range evidence.StaleCapture(captureInputs, current) {
+			stale[caseID] = "captured baseline definition or input " + input + " changed"
+		}
+		if !filtered && len(captured.Cases) != len(cases) {
+			res.Cases = []CaseResult{{Case: casefile.Case{ID: "<capture>"}, Err: fmt.Errorf("captured case set changed; capture the baseline again")}}
+			return res
+		}
+		for _, c := range cases {
+			if _, ok := captured.Cases[c.ID]; !ok {
+				res.Cases = []CaseResult{{Case: casefile.Case{ID: "<capture>"}, Err: fmt.Errorf("captured case set changed; capture the baseline again")}}
+				return res
+			}
+		}
+	} else {
+		stored, loadErr := evidence.Load(root, u.ID)
+		if loadErr != nil {
+			res.Cases = []CaseResult{{Case: casefile.Case{ID: "<evidence>"}, Err: loadErr}}
+			return res
+		}
+		if !opts.RefreshEvidence {
+			for caseID, input := range evidence.Stale(stored, current) {
+				stale[caseID] = "baseline definition or input " + input + " changed"
+			}
+		}
 	}
 
 	for _, c := range cases {
 		if detail, ok := stale[c.ID]; ok {
-			res.Cases = append(res.Cases, CaseResult{Case: c, Err: fmt.Errorf("stale evidence: %s (rerun with --refresh-evidence or parity capture)", detail)})
+			res.Cases = append(res.Cases, CaseResult{Case: c, Err: fmt.Errorf("stale evidence: %s; rerun the live baseline or capture it again", detail)})
 			continue
 		}
 		res.Cases = append(res.Cases, runCase(root, c, captured, opts.Offline))
 	}
 
+	// A passing comparison cannot be attached to inputs or case definitions
+	// that changed while the two sides were running.
+	afterCases, readErr := os.ReadFile(casePath)
+	afterBaseline, baseErr := evidence.Fingerprints(root, u, cases)
+	afterCandidate, candidateErr := evidence.CandidateFingerprints(root, cases)
+	if readErr != nil || !bytes.Equal(caseBytes, afterCases) || baseErr != nil || candidateErr != nil || len(evidence.StaleCapture(current, afterBaseline)) != 0 || len(evidence.StaleCapture(candidateInputs, afterCandidate)) != 0 {
+		res.Cases = append(res.Cases, CaseResult{Case: casefile.Case{ID: "<inputs>"}, Err: fmt.Errorf("case definitions or declared inputs changed during the run")})
+		return res
+	}
+
 	// Keep blocking on stale evidence until the user explicitly refreshes it.
-	if len(current) > 0 && !opts.NoEvidenceWrite && (len(stale) == 0 || opts.RefreshEvidence) {
+	if !opts.Offline && len(current) > 0 && !opts.NoEvidenceWrite && (len(stale) == 0 || opts.RefreshEvidence) {
 		if err := evidence.Save(root, u.ID, current); err != nil {
 			res.Cases = append(res.Cases, CaseResult{Case: casefile.Case{ID: "<evidence>"}, Err: err})
 		}
@@ -213,10 +456,16 @@ func runCase(root string, c casefile.Case, captured *record.Capture, offline boo
 	if baseline.Err != nil {
 		return CaseResult{Case: c, Err: fmt.Errorf("baseline: %w", baseline.Err)}
 	}
+	if c.RequireExitZero && baseline.ExitCode != 0 {
+		return CaseResult{Case: c, Err: fmt.Errorf("baseline command exited %d", baseline.ExitCode)}
+	}
 
 	candidate := run.Execute(root, c.Candidate, stdin, timeout)
 	if candidate.Err != nil {
 		return CaseResult{Case: c, Err: fmt.Errorf("candidate: %w", candidate.Err)}
+	}
+	if c.RequireExitZero && candidate.ExitCode != 0 {
+		return CaseResult{Case: c, Err: fmt.Errorf("candidate command exited %d", candidate.ExitCode)}
 	}
 
 	var out compare.Outcome
@@ -225,6 +474,12 @@ func runCase(root string, c casefile.Case, captured *record.Capture, offline boo
 		out = compare.JSONWith(baseline, candidate, jsonOptions(c))
 	case casefile.ModeFrame:
 		out = compare.Frame(baseline, candidate)
+	case casefile.ModeImage:
+		var err error
+		out, err = compare.Image(baseline, candidate)
+		if err != nil {
+			return CaseResult{Case: c, Err: err}
+		}
 	default:
 		out = compare.Exec(baseline, candidate)
 	}
@@ -275,7 +530,7 @@ func capturedCase(captured *record.Capture, c casefile.Case) (record.CaseCapture
 }
 
 func jsonOptions(c casefile.Case) compare.JSONOptions {
-	return compare.JSONOptions{IgnorePaths: c.IgnorePaths, SortArrays: c.SortArrays}
+	return compare.JSONOptions{IgnorePaths: c.IgnorePaths, SortArrays: c.SortArrays, SortPaths: c.SortPaths}
 }
 
 // Print writes a human readable summary.

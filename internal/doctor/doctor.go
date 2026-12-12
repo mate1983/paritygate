@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/mate1983/paritygate/internal/casefile"
+	"github.com/mate1983/paritygate/internal/evidence"
 	"github.com/mate1983/paritygate/internal/manifest"
 )
 
@@ -27,12 +28,28 @@ func Run(root string, m *manifest.Manifest, configPath string, out, errw io.Writ
 
 	ok("manifest %s (%d units)", configPath, len(m.Units))
 	for _, u := range m.Units {
+		if u.EffectiveScope() == "excluded" {
+			ok("unit %s: excluded", u.ID)
+			continue
+		}
+		if u.EffectiveScope() == "pending" {
+			fail("unit %s: scope pending", u.ID)
+			continue
+		}
+		if u.Cases == "" {
+			fail("unit %s: no cases", u.ID)
+			continue
+		}
 		cases, err := casefile.Load(root, u.Cases)
 		if err != nil {
 			fail("unit %s: %v", u.ID, err)
 			continue
 		}
 		bad := 0
+		if _, err := evidence.Fingerprints(root, u, cases); err != nil {
+			fail("unit %s: %v", u.ID, err)
+			bad++
+		}
 		for _, c := range cases {
 			if c.Mode() == casefile.ModeHTTP {
 				// URLs were validated while loading the case file.
@@ -61,12 +78,16 @@ func Run(root string, m *manifest.Manifest, configPath string, out, errw io.Writ
 
 func checkCommand(root string, side casefile.Side, c casefile.Case) error {
 	cmd := side.Argv[0]
-	if strings.Contains(cmd, "/") {
+	if strings.ContainsAny(cmd, `/\`) {
 		path := cmd
 		if !filepath.IsAbs(path) {
 			base := root
 			if side.Dir != "" {
-				base = filepath.Join(root, side.Dir)
+				if filepath.IsAbs(side.Dir) {
+					base = side.Dir
+				} else {
+					base = filepath.Join(root, side.Dir)
+				}
 			}
 			path = filepath.Join(base, path)
 		}

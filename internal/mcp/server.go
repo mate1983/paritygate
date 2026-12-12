@@ -1,8 +1,7 @@
-// Package mcp serves a read-only Model Context Protocol server over stdio.
+// Package mcp serves a Model Context Protocol server over stdio.
 //
-// The tools never write project files: no fingerprints, captures or reports.
-// They do execute the configured commands, so treat them as an open-world
-// capability and keep the candidate under test isolated.
+// The server does not write fingerprints, captures or reports. Configured
+// commands and HTTP requests can have side effects; use an isolated environment.
 package mcp
 
 import (
@@ -13,7 +12,9 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/mate1983/paritygate/internal/casefile"
 	"github.com/mate1983/paritygate/internal/gate"
+	"github.com/mate1983/paritygate/internal/ledger"
 	"github.com/mate1983/paritygate/internal/manifest"
 	"github.com/mate1983/paritygate/internal/version"
 )
@@ -110,9 +111,9 @@ func (s *server) handle(req request) (any, *rpcError) {
 				"tools": map[string]any{"listChanged": false},
 			},
 			"serverInfo": map[string]any{"name": "paritygate", "version": version.Number},
-			"instructions": "Read-only parity tools. units lists work in dependency order; " +
-				"compare runs one unit and returns case diffs; gate runs units and returns exit 0/1/2. " +
-				"These tools never write project files.",
+			"instructions": "units lists work in dependency order; " +
+				"ledger lists mapping and unrun scope; compare runs a unit and prerequisites; gate returns exit 0/1/2. " +
+				"The server does not write evidence or reports; configured commands and HTTP requests can have side effects.",
 		}, nil
 	case "ping":
 		return map[string]any{}, nil
@@ -138,13 +139,25 @@ func toolDefs() []map[string]any {
 			"annotations": map[string]any{"openWorldHint": false},
 		},
 		{
+			"name":        "ledger",
+			"description": "List source-to-target mappings and scope as an unrun inventory. Does not execute cases.",
+			"inputSchema": map[string]any{
+				"type":                 "object",
+				"properties":           map[string]any{},
+				"additionalProperties": false,
+			},
+			"annotations": map[string]any{"openWorldHint": false},
+		},
+		{
 			"name":        "compare",
-			"description": "Run one unit (optionally one case) and return per-case diffs. Never writes project files.",
+			"description": "Run one unit (optionally one case) and its prerequisites. The server does not write reports or evidence; configured commands and requests may have side effects.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"unit": map[string]any{"type": "string", "description": "unit id"},
-					"case": map[string]any{"type": "string", "description": "case id; omit to compare every case"},
+					"unit":               map[string]any{"type": "string", "description": "unit id"},
+					"case":               map[string]any{"type": "string", "description": "case id; omit to compare every case"},
+					"offline":            map[string]any{"type": "boolean", "description": "use captured baseline"},
+					"require_provenance": map[string]any{"type": "boolean", "description": "require source and target references"},
 				},
 				"required":             []string{"unit"},
 				"additionalProperties": false,
@@ -162,6 +175,8 @@ func toolDefs() []map[string]any {
 						"items":       map[string]any{"type": "string"},
 						"description": "unit ids; omit for every unit",
 					},
+					"offline":            map[string]any{"type": "boolean", "description": "use captured baselines"},
+					"require_provenance": map[string]any{"type": "boolean", "description": "require source and target references"},
 				},
 				"additionalProperties": false,
 			},
@@ -203,6 +218,8 @@ func (s *server) callTool(raw json.RawMessage) (any, *rpcError) {
 	switch params.Name {
 	case "units":
 		return s.unitsTool()
+	case "ledger":
+		return s.ledgerTool()
 	case "compare":
 		return s.compareTool(params.Arguments)
 	case "gate":
@@ -210,6 +227,18 @@ func (s *server) callTool(raw json.RawMessage) (any, *rpcError) {
 	default:
 		return nil, &rpcError{Code: -32602, Message: fmt.Sprintf("unknown tool %q", params.Name)}
 	}
+}
+
+func (s *server) ledgerTool() (any, *rpcError) {
+	m, rerr := s.load()
+	if rerr != nil {
+		return nil, rerr
+	}
+	units, err := m.Select(nil)
+	if err != nil {
+		return nil, &rpcError{Code: -32603, Message: err.Error()}
+	}
+	return textResult(ledger.Entries(units), false), nil
 }
 
 func (s *server) load() (*manifest.Manifest, *rpcError) {
@@ -234,10 +263,14 @@ func (s *server) unitsTool() (any, *rpcError) {
 
 func (s *server) compareTool(raw json.RawMessage) (any, *rpcError) {
 	var args struct {
-		Unit string `json:"unit"`
-		Case string `json:"case"`
+		Unit              string `json:"unit"`
+		Case              string `json:"case"`
+		Offline           bool   `json:"offline"`
+		RequireProvenance bool   `json:"require_provenance"`
 	}
-	if err := json.Unmarshal(raw, &args); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&args); err != nil {
 		return nil, &rpcError{Code: -32602, Message: "invalid params: " + err.Error()}
 	}
 	if args.Unit == "" {
@@ -247,37 +280,44 @@ func (s *server) compareTool(raw json.RawMessage) (any, *rpcError) {
 	if rerr != nil {
 		return nil, rerr
 	}
-	sum := gate.Run(s.root, selected, gate.Options{NoEvidenceWrite: true})
-	report := buildReport(sum)
-
 	if args.Case != "" {
 		found := false
-		for i := range report.Units {
-			cases := report.Units[i].Cases
-			filtered := make([]caseReport, 0, 1)
-			for _, c := range cases {
-				if c.ID == args.Case {
-					filtered = append(filtered, c)
-					found = true
-				}
+		for _, u := range selected {
+			if u.ID != args.Unit {
+				continue
 			}
-			report.Units[i].Cases = filtered
+			cases, err := casefile.Load(s.root, u.Cases)
+			if err != nil {
+				return nil, &rpcError{Code: -32603, Message: "cannot load unit cases"}
+			}
+			for _, c := range cases {
+				found = found || c.ID == args.Case
+			}
 		}
 		if !found {
 			return nil, &rpcError{Code: -32602, Message: fmt.Sprintf("case %q not found in unit %q", args.Case, args.Unit)}
 		}
-		recompute(&report)
 	}
+	opts := gate.Options{NoEvidenceWrite: true, Offline: args.Offline, RequireProvenance: args.RequireProvenance}
+	if args.Case != "" {
+		opts.CaseUnit, opts.CaseID = args.Unit, args.Case
+	}
+	sum := gate.Run(s.root, selected, opts)
+	report := buildReport(sum)
 	isError := reportHasErrors(report)
 	return textResult(report, isError), nil
 }
 
 func (s *server) gateTool(raw json.RawMessage) (any, *rpcError) {
 	var args struct {
-		Units []string `json:"units"`
+		Units             []string `json:"units"`
+		Offline           bool     `json:"offline"`
+		RequireProvenance bool     `json:"require_provenance"`
 	}
 	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &args); err != nil {
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&args); err != nil {
 			return nil, &rpcError{Code: -32602, Message: "invalid params: " + err.Error()}
 		}
 	}
@@ -285,7 +325,7 @@ func (s *server) gateTool(raw json.RawMessage) (any, *rpcError) {
 	if rerr != nil {
 		return nil, rerr
 	}
-	sum := gate.Run(s.root, selected, gate.Options{NoEvidenceWrite: true})
+	sum := gate.Run(s.root, selected, gate.Options{NoEvidenceWrite: true, Offline: args.Offline, RequireProvenance: args.RequireProvenance})
 	report := buildReport(sum)
 	report.Exit = sum.Exit
 	return textResult(report, sum.Exit == gate.ExitBroken), nil
@@ -325,46 +365,17 @@ func buildReport(sum gate.Summary) gateReport {
 }
 
 func reportHasErrors(r gateReport) bool {
+	if r.Exit == gate.ExitBroken {
+		return true
+	}
 	for _, u := range r.Units {
 		for _, c := range u.Cases {
-			if c.Status == "ERROR" {
+			if c.Status == "ERROR" || c.Status == "BLOCKED" {
 				return true
 			}
 		}
 	}
 	return false
-}
-
-// recompute refreshes status/exit/summary after filtering to a single case.
-func recompute(r *gateReport) {
-	r.Exit = 0
-	cases, matched, passed := 0, 0, 0
-	for i := range r.Units {
-		u := &r.Units[i]
-		worst := "PASS"
-		for _, c := range u.Cases {
-			cases++
-			switch c.Status {
-			case "ERROR":
-				worst = "ERROR"
-				r.Exit = 2
-			case "DIFF":
-				if worst != "ERROR" {
-					worst = "DIFF"
-				}
-				if r.Exit < 2 {
-					r.Exit = 1
-				}
-			default:
-				matched++
-			}
-		}
-		u.Status = worst
-		if worst == "PASS" {
-			passed++
-		}
-	}
-	r.Summary = map[string]int{"cases": cases, "matched": matched, "unitsPassed": passed}
 }
 
 func textResult(v any, isError bool) map[string]any {

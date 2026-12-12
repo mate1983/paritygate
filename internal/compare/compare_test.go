@@ -71,6 +71,17 @@ func TestJSONInvalid(t *testing.T) {
 	}
 }
 
+func TestJSONDuplicateObjectKeysCannotMatchCollapsedObject(t *testing.T) {
+	baseline := run.Result{Stdout: []byte(`{"outer":{"n":1,"n":2}}`)}
+	candidate := run.Result{Stdout: []byte(`{"outer":{"n":2}}`)}
+	if out := JSON(baseline, candidate); out.OK {
+		t.Fatal("duplicate keys were silently collapsed before comparison")
+	}
+	if out := HTTP(jsonResponse(200, nil, string(baseline.Stdout)), jsonResponse(200, nil, string(candidate.Stdout)), HTTPOptions{}); out.OK {
+		t.Fatal("HTTP body with duplicate keys matched a different object")
+	}
+}
+
 func TestJSONIgnorePaths(t *testing.T) {
 	baseline := run.Result{Stdout: []byte(`{"data":{"serverTime":"a","traceId":"x","rows":[{"id":1}]}}`)}
 	candidate := run.Result{Stdout: []byte(`{"data":{"serverTime":"b","traceId":"y","rows":[{"id":1}]}}`)}
@@ -84,6 +95,14 @@ func TestJSONIgnorePaths(t *testing.T) {
 	}
 }
 
+func TestJSONIgnorePathMayBeAbsentOnOneSide(t *testing.T) {
+	baseline := run.Result{Stdout: []byte(`{"data":{"value":1,"traceId":"private"}}`)}
+	candidate := run.Result{Stdout: []byte(`{"data":{"value":1}}`)}
+	if out := JSONWith(baseline, candidate, JSONOptions{IgnorePaths: []string{"$.data.traceId"}}); !out.OK {
+		t.Fatalf("ignored missing field produced diffs: %+v", out.Diffs)
+	}
+}
+
 func TestJSONSortArrays(t *testing.T) {
 	baseline := run.Result{Stdout: []byte(`{"rows":[{"id":"a"},{"id":"b"}]}`)}
 	candidate := run.Result{Stdout: []byte(`{"rows":[{"id":"b"},{"id":"a"}]}`)}
@@ -93,6 +112,75 @@ func TestJSONSortArrays(t *testing.T) {
 	}
 	if out := JSONWith(baseline, candidate, JSONOptions{SortArrays: true}); !out.OK {
 		t.Fatalf("diffs = %+v, want match", out.Diffs)
+	}
+}
+
+func TestIgnoredNestedPathDoesNotHideDottedKey(t *testing.T) {
+	baseline := run.Result{Stdout: []byte(`{"a.b":1,"a":{"b":1}}`)}
+	candidate := run.Result{Stdout: []byte(`{"a.b":2,"a":{"b":1}}`)}
+	out := JSONWith(baseline, candidate, JSONOptions{IgnorePaths: []string{"$.a.b"}})
+	if out.OK || len(out.Diffs) != 1 || out.Diffs[0].Path != `$["a.b"]` {
+		t.Fatalf("dotted object key was hidden or ambiguous: %+v", out.Diffs)
+	}
+}
+
+func TestSortPathsPreservesOtherArrayOrder(t *testing.T) {
+	baseline := run.Result{Stdout: []byte(`{"rows":[{"id":"a"},{"id":"b"}],"timeline":[1,2]}`)}
+	candidate := run.Result{Stdout: []byte(`{"rows":[{"id":"b"},{"id":"a"}],"timeline":[2,1]}`)}
+	out := JSONWith(baseline, candidate, JSONOptions{SortPaths: []string{"$.rows"}})
+	if out.OK || len(out.Diffs) != 2 || !strings.HasPrefix(out.Diffs[0].Path, "$.timeline[") {
+		t.Fatalf("timeline order was lost or rows were not sorted: %+v", out.Diffs)
+	}
+	candidate.Stdout = []byte(`{"rows":[{"id":"b"},{"id":"a"}],"timeline":[1,2]}`)
+	if out := JSONWith(baseline, candidate, JSONOptions{SortPaths: []string{"$.rows"}}); !out.OK {
+		t.Fatalf("explicitly unordered rows differed: %+v", out.Diffs)
+	}
+}
+
+func TestSortedArraysIgnoreFieldsBeforeMatchingElements(t *testing.T) {
+	baseline := run.Result{Stdout: []byte(`{"rows":[{"id":1,"value":"A"},{"id":2,"value":"B"}]}`)}
+	candidate := run.Result{Stdout: []byte(`{"rows":[{"id":1,"value":"B"},{"id":2,"value":"A"}]}`)}
+	options := JSONOptions{SortPaths: []string{"$.rows"}, IgnorePaths: []string{"$.rows[0].id", "$.rows[1].id"}}
+	if out := JSONWith(baseline, candidate, options); !out.OK {
+		t.Fatalf("ignored fields affected unordered matching: %+v", out.Diffs)
+	}
+}
+
+func TestSortedArraysDoNotIgnoreAnotherElementAfterSorting(t *testing.T) {
+	baseline := run.Result{Stdout: []byte(`{"rows":[{"id":2,"value":"ignored"},{"id":1,"value":"A"}]}`)}
+	candidate := run.Result{Stdout: []byte(`{"rows":[{"id":2,"value":"ignored"},{"id":1,"value":"B"}]}`)}
+	options := JSONOptions{SortPaths: []string{"$.rows"}, IgnorePaths: []string{"$.rows[0].value"}}
+	if out := JSONWith(baseline, candidate, options); out.OK {
+		t.Fatal("difference in the second input element was incorrectly ignored after sorting")
+	}
+}
+
+func TestSortedArraysMatchEquivalentNumberRepresentations(t *testing.T) {
+	baseline := run.Result{Stdout: []byte(`[{"n":1.00},{"n":1.01}]`)}
+	candidate := run.Result{Stdout: []byte(`[{"n":1.01},{"n":1e0}]`)}
+	if out := JSONWith(baseline, candidate, JSONOptions{SortArrays: true}); !out.OK {
+		t.Fatalf("equivalent numbers sorted differently: %+v", out.Diffs)
+	}
+}
+
+func TestJSONNumbersWithHugeExponents(t *testing.T) {
+	baseline := run.Result{Stdout: []byte(`{"n":1e1000000000}`)}
+	candidate := run.Result{Stdout: []byte(`{"n":10e999999999}`)}
+	if out := JSON(baseline, candidate); !out.OK {
+		t.Fatalf("equal numbers with large exponents differed: %+v", out.Diffs)
+	}
+	candidate.Stdout = []byte(`{"n":10e999999998}`)
+	if out := JSON(baseline, candidate); out.OK {
+		t.Fatal("different numbers with large exponents matched")
+	}
+}
+
+func TestIgnoreArrayElementBeforeSorting(t *testing.T) {
+	baseline := run.Result{Stdout: []byte(`{"rows":[99,2,1]}`)}
+	candidate := run.Result{Stdout: []byte(`{"rows":[88,1,2]}`)}
+	options := JSONOptions{SortPaths: []string{"$.rows"}, IgnorePaths: []string{"$.rows[0]"}}
+	if out := JSONWith(baseline, candidate, options); !out.OK {
+		t.Fatalf("ignored element affected comparison: %+v", out.Diffs)
 	}
 }
 
@@ -124,6 +212,14 @@ func TestHTTPCompare(t *testing.T) {
 	out = HTTP(baseline, candidate, HTTPOptions{})
 	if len(out.Diffs) != 1 || out.Diffs[0].Path != "$.serverTime" {
 		t.Fatalf("diffs = %+v, want $.serverTime", out.Diffs)
+	}
+}
+
+func TestHTTPHeadersDistinguishMultipleValuesFromOneCombinedValue(t *testing.T) {
+	baseline := jsonResponse(200, http.Header{"Set-Cookie": {"a=1", "b=2"}}, `{}`)
+	candidate := jsonResponse(200, http.Header{"Set-Cookie": {"a=1, b=2"}}, `{}`)
+	if out := HTTP(baseline, candidate, HTTPOptions{CompareHeaders: []string{"set-cookie"}}); out.OK {
+		t.Fatal("separate header values were treated as a combined value")
 	}
 }
 

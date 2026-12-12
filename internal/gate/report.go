@@ -6,9 +6,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/mate1983/paritygate/internal/compare"
+	"github.com/mate1983/paritygate/internal/ledger"
+	"github.com/mate1983/paritygate/internal/version"
 )
+
+// WriteReport writes a point-in-time report for an already evaluated run.
+func WriteReport(root string, s Summary) error { return writeReport(root, s) }
 
 func writeReport(root string, s Summary) error {
 	if err := writeMarkdown(filepath.Join(root, "parity-report.md"), s); err != nil {
@@ -19,17 +25,36 @@ func writeReport(root string, s Summary) error {
 
 func writeMarkdown(path string, s Summary) error {
 	var b strings.Builder
-	b.WriteString("# Parity report\n\n")
+	b.WriteString("# Parity report\n\nThis is a point-in-time result for the listed cases, not proof of complete migration coverage.\n\n")
+	if !s.StartedAt.IsZero() {
+		fmt.Fprintf(&b, "- run started: %s\n", s.StartedAt.UTC().Format(time.RFC3339))
+	}
+	if s.CompareMode != "" {
+		fmt.Fprintf(&b, "- comparison: %s\n", s.CompareMode)
+	}
+	fmt.Fprintf(&b, "- tool: %s\n", version.Number)
+	fmt.Fprintf(&b, "- runtime identity: %s\n", s.RuntimeStatus)
+	if s.RuntimeDigest != "" {
+		fmt.Fprintf(&b, "- runtime contract sha256: %s\n", s.RuntimeDigest)
+	}
 	cases, matched, unitsPassed := s.Totals()
 	fmt.Fprintf(&b, "- units passed: %d/%d\n", unitsPassed, len(s.Units))
-	fmt.Fprintf(&b, "- cases matched: %d/%d\n", matched, cases)
+	fmt.Fprintf(&b, "- cases matched / listed: %d/%d (not a coverage measure)\n", matched, cases)
 	fmt.Fprintf(&b, "- exit: %d\n\n", s.Exit)
+	b.WriteString("| unit | title | component | scope | status | sources | targets | dependencies | evidence | reason |\n|---|---|---|---|---|---|---|---|---|---|\n")
+	for _, u := range s.Units {
+		fmt.Fprintf(&b, "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
+			ledger.Escape(u.Unit.ID), ledger.Escape(u.Unit.Title), ledger.Escape(u.Unit.Component), ledger.Escape(u.Unit.EffectiveScope()), u.Status(),
+			ledger.Escape(ledger.References(u.Unit.Sources)), ledger.Escape(ledger.References(u.Unit.Targets)),
+			ledger.Escape(strings.Join(u.Unit.Deps, ", ")), ledger.Escape(strings.Join(u.Unit.Evidence, ", ")), ledger.Escape(u.Unit.Reason))
+	}
+	b.WriteString("\n")
 	b.WriteString("| unit | case | status | detail |\n|---|---|---|---|\n")
 	for _, u := range s.Units {
 		for _, c := range u.Cases {
 			detail := ""
 			if c.Err != nil {
-				detail = c.Err.Error()
+				detail = "case did not run; inspect local command output"
 			} else if len(c.Diffs) > 0 {
 				detail = diffsLine(c.Diffs)
 			}
@@ -58,7 +83,7 @@ func writeMismatches(path string, s Summary) error {
 	for _, u := range s.Units {
 		for _, c := range u.Cases {
 			if c.Err != nil {
-				if err := enc.Encode(mismatch{Unit: u.Unit.ID, Case: c.Case.ID, Kind: "error", Detail: "case did not run", Error: c.Err.Error()}); err != nil {
+				if err := enc.Encode(mismatch{Unit: u.Unit.ID, Case: c.Case.ID, Kind: "error", Detail: "case did not run; inspect local command output"}); err != nil {
 					return err
 				}
 				continue

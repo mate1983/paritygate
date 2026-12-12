@@ -3,7 +3,10 @@ package fetch
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -43,22 +46,38 @@ func Do(req casefile.HTTPRequest, timeout time.Duration) Response {
 	}
 	r, err := http.NewRequestWithContext(ctx, method, req.URL, body)
 	if err != nil {
-		return Response{Err: err}
+		return Response{Err: errors.New("invalid HTTP request")}
 	}
 	for k, v := range req.Headers {
 		r.Header.Set(k, v)
 	}
 
-	client := &http.Client{Timeout: timeout}
+	client := &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	res, err := client.Do(r)
 	if err != nil {
-		return Response{Err: err}
+		// net/http errors embed the complete URL, including query credentials.
+		if errors.Is(err, context.DeadlineExceeded) {
+			return Response{Err: errors.New("HTTP request timed out")}
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return Response{Err: errors.New("HTTP request timed out")}
+		}
+		return Response{Err: errors.New("HTTP request failed")}
 	}
 	defer res.Body.Close()
 
-	data, err := io.ReadAll(io.LimitReader(res.Body, MaxBody))
+	data, err := io.ReadAll(io.LimitReader(res.Body, MaxBody+1))
 	if err != nil {
-		return Response{Status: res.StatusCode, Header: res.Header, Err: err}
+		return Response{Status: res.StatusCode, Header: res.Header, Err: errors.New("HTTP response read failed")}
+	}
+	if len(data) > MaxBody {
+		return Response{Status: res.StatusCode, Header: res.Header, Err: fmt.Errorf("HTTP response exceeds %d-byte limit", MaxBody)}
 	}
 	return Response{Status: res.StatusCode, Header: res.Header, Body: data}
 }

@@ -7,28 +7,97 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/mate1983/paritygate/internal/casefile"
+	"github.com/mate1983/paritygate/internal/manifest"
+	"github.com/mate1983/paritygate/internal/privatefile"
 )
 
-// Fingerprints hashes every input referenced by cases. Keys are caseID|input.
-func Fingerprints(root string, cases []casefile.Case) (map[string]string, error) {
+// Fingerprints binds a capture to its baseline definition, comparison rules,
+// explicit inputs and stdin_file. Candidate commands are deliberately excluded:
+// they may evolve while a fixed baseline is replayed.
+func Fingerprints(root string, unit manifest.Unit, cases []casefile.Case) (map[string]string, error) {
 	out := map[string]string{}
 	for _, c := range cases {
+		definition := struct {
+			ID                 string               `json:"id"`
+			Compare            string               `json:"compare"`
+			Stdin              string               `json:"stdin"`
+			StdinFile          string               `json:"stdin_file"`
+			StdinHex           string               `json:"stdin_hex"`
+			StdinBase64        string               `json:"stdin_base64"`
+			TimeoutMS          int                  `json:"timeout_ms"`
+			RequireExitZero    bool                 `json:"require_exit_zero,omitempty"`
+			AllowNonzeroReason string               `json:"allow_nonzero_reason,omitempty"`
+			Inputs             []string             `json:"inputs"`
+			IgnorePaths        []string             `json:"ignore_paths"`
+			SortArrays         bool                 `json:"sort_arrays"`
+			SortPaths          []string             `json:"sort_paths"`
+			CompareHeaders     []string             `json:"compare_headers"`
+			Baseline           casefile.Side        `json:"baseline"`
+			Sources            []manifest.Reference `json:"sources"`
+		}{c.ID, c.Compare, c.Stdin, c.StdinFile, c.StdinHex, c.StdinBase64, c.TimeoutMS, c.RequireExitZero, c.AllowNonzeroReason, c.Inputs, c.IgnorePaths, c.SortArrays, c.SortPaths, c.CompareHeaders, c.Baseline, unit.Sources}
+		data, err := json.Marshal(definition)
+		if err != nil {
+			return nil, fmt.Errorf("fingerprint case %q: %w", c.ID, err)
+		}
+		sum := sha256.Sum256(data)
+		out[c.ID+"|@definition"] = hex.EncodeToString(sum[:])
+		if c.StdinFile != "" {
+			if err := fingerprintFile(out, root, c.ID, "@stdin:"+c.StdinFile, c.StdinFile, casefile.MaxStdin); err != nil {
+				return nil, err
+			}
+		}
 		for _, input := range c.Inputs {
-			path := input
-			if !filepath.IsAbs(path) {
-				path = filepath.Join(root, input)
+			if err := fingerprintFile(out, root, c.ID, "@input:"+input, input, 0); err != nil {
+				return nil, err
 			}
-			data, err := os.ReadFile(path)
-			if err != nil {
-				return nil, fmt.Errorf("case %q input %s: %w", c.ID, input, err)
+		}
+	}
+	return out, nil
+}
+
+func fingerprintFile(out map[string]string, root, id, key, input string, maxSize int64) error {
+	path := input
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(root, input)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("case %q input %s: %w", id, input, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("case %q input %s is not a regular file", id, input)
+	}
+	if maxSize > 0 && info.Size() > maxSize {
+		return fmt.Errorf("case %q input %s exceeds %d-byte limit", id, input, maxSize)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("case %q input %s: %w", id, input, err)
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return fmt.Errorf("case %q input %s: %w", id, input, err)
+	}
+	out[id+"|"+key] = hex.EncodeToString(h.Sum(nil))
+	return nil
+}
+
+// CandidateFingerprints checks files used by the current candidate. They are
+// deliberately not part of the fixed baseline capture.
+func CandidateFingerprints(root string, cases []casefile.Case) (map[string]string, error) {
+	out := map[string]string{}
+	for _, c := range cases {
+		for _, input := range c.CandidateInputs {
+			if err := fingerprintFile(out, root, c.ID, "@candidate:"+input, input, 0); err != nil {
+				return nil, err
 			}
-			sum := sha256.Sum256(data)
-			out[c.ID+"|"+input] = hex.EncodeToString(sum[:])
 		}
 	}
 	return out, nil
@@ -57,18 +126,33 @@ func Load(root, unitID string) (map[string]string, error) {
 
 // Save writes fingerprints for a unit.
 func Save(root, unitID string, fingerprints map[string]string) error {
-	path := Path(root, unitID)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return fmt.Errorf("create evidence dir: %w", err)
-	}
 	data, err := json.MarshalIndent(fingerprints, "", "  ")
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
+	if err := privatefile.Write(root, "evidence", safeName(unitID)+".json", append(data, '\n')); err != nil {
 		return fmt.Errorf("write evidence for %s: %w", unitID, err)
 	}
 	return nil
+}
+
+// StaleCapture checks both directions. Offline replay must not accept a missing,
+// added, removed or changed fingerprint from the immutable capture.
+func StaleCapture(stored, current map[string]string) map[string]string {
+	out := map[string]string{}
+	for key, hash := range current {
+		if old, ok := stored[key]; !ok || old != hash {
+			id, input, _ := strings.Cut(key, "|")
+			out[id] = input
+		}
+	}
+	for key := range stored {
+		if _, ok := current[key]; !ok {
+			id, input, _ := strings.Cut(key, "|")
+			out[id] = input
+		}
+	}
+	return out
 }
 
 // Stale reports inputs whose stored fingerprint differs from the current one.

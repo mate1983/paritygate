@@ -49,6 +49,14 @@ func TestLoadModesAndStdin(t *testing.T) {
 	}
 }
 
+func TestTimeoutCannotOverflowDuration(t *testing.T) {
+	dir := t.TempDir()
+	writeCaseFile(t, dir, `{"id":"overflow","timeout_ms":9223372036855,"baseline":{"argv":["true"]},"candidate":{"argv":["true"]}}`)
+	if _, err := Load(dir, "cases.jsonl"); err == nil {
+		t.Fatal("overflowing timeout was accepted")
+	}
+}
+
 func TestStdinFile(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "frame.bin"), []byte{0xde, 0xad}, 0o644); err != nil {
@@ -61,6 +69,26 @@ func TestStdinFile(t *testing.T) {
 	}
 	if !bytes.Equal(data, []byte{0xde, 0xad}) {
 		t.Fatalf("stdin = %v", data)
+	}
+}
+
+func TestStdinFileRejectsOversizedAndNonRegularInputs(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "large.bin")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(MaxStdin + 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"large.bin", os.DevNull} {
+		if _, err := (Case{StdinFile: name}).StdinBytes(dir); err == nil {
+			t.Fatalf("unsafe stdin file %q was accepted", name)
+		}
 	}
 }
 
@@ -94,6 +122,16 @@ func TestInvalidCases(t *testing.T) {
 			name: "http request without mode",
 			line: `{"id":"x","baseline":{"argv":["cat"],"http":{"url":"http://a"}},"candidate":{"argv":["cat"]}}`,
 			want: "without compare: http",
+		},
+		{
+			name: "unknown comparison option",
+			line: `{"id":"x","sort_array":true,"baseline":{"argv":["cat"]},"candidate":{"argv":["cat"]}}`,
+			want: "unknown field",
+		},
+		{
+			name: "unsafe case id",
+			line: `{"id":"x|other","baseline":{"argv":["cat"]},"candidate":{"argv":["cat"]}}`,
+			want: "case id",
 		},
 	}
 	for _, tc := range tests {

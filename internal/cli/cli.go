@@ -14,8 +14,11 @@ import (
 	"github.com/mate1983/paritygate/internal/capture"
 	"github.com/mate1983/paritygate/internal/doctor"
 	"github.com/mate1983/paritygate/internal/gate"
+	"github.com/mate1983/paritygate/internal/ledger"
 	"github.com/mate1983/paritygate/internal/manifest"
 	"github.com/mate1983/paritygate/internal/mcp"
+	"github.com/mate1983/paritygate/internal/runbundle"
+	"github.com/mate1983/paritygate/internal/runtimecheck"
 	"github.com/mate1983/paritygate/internal/scaffold"
 	"github.com/mate1983/paritygate/internal/version"
 )
@@ -23,20 +26,24 @@ import (
 // Version is the tool version.
 const Version = version.Number
 
-const usage = `paritygate proves that a port behaves like the original, one unit at a time.
+const usage = `paritygate compares selected behaviors of an original and a port using explicit cases.
 
 Usage:
   parity init    [--root DIR] [--force]
   parity units   [--root DIR] [--config FILE] [--json]
+  parity ledger  [--root DIR] [--config FILE] [--json]
   parity capture [--root DIR] [--config FILE] [--unit ID ...]
-  parity gate    [--root DIR] [--config FILE] [--unit ID ...] [--report] [--refresh-evidence] [--offline]
+  parity gate    [--root DIR] [--config FILE] [--unit ID ... | --full] [--feature ID] [--runtime-contract FILE] [--run-evidence DIR] [--test-evidence DIR] [--report] [--require-provenance] [--refresh-evidence] [--no-evidence-write] [--offline]
+  parity tests   [--root DIR] [--config FILE] [--runtime-contract FILE] [--test-input FILE ...] [--min N] [--timeout SECONDS] [--evidence-dir DIR] -- COMMAND ... {report}
+  parity verify-tests --dir DIR --runtime-contract FILE [--root DIR] [--config FILE]
+  parity verify-run --dir DIR --runtime-contract FILE [--root DIR] [--config FILE]
   parity doctor  [--root DIR] [--config FILE]
   parity mcp     [--root DIR] [--config FILE]
   parity version
   parity help
 
-Exit codes:
-  0  every selected case matched
+Gate exit codes:
+  0  at least one selected unit ran and all selected in-scope cases matched
   1  at least one case differs
   2  invalid input, missing or stale evidence, or a case did not run
 `
@@ -52,10 +59,18 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return cmdInit(args[1:], stdout, stderr)
 	case "units":
 		return cmdUnits(args[1:], stdout, stderr)
+	case "ledger":
+		return cmdLedger(args[1:], stdout, stderr)
 	case "capture":
 		return cmdCapture(args[1:], stdout, stderr)
 	case "gate":
 		return cmdGate(args[1:], stdout, stderr)
+	case "tests":
+		return cmdTests(args[1:], stdout, stderr)
+	case "verify-tests":
+		return cmdVerifyTests(args[1:], stdout, stderr)
+	case "verify-run":
+		return cmdVerifyRun(args[1:], stdout, stderr)
 	case "doctor":
 		return cmdDoctor(args[1:], stdout, stderr)
 	case "mcp":
@@ -70,6 +85,38 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "parity: unknown command %q\n\n%s", args[0], usage)
 		return gate.ExitBroken
 	}
+}
+
+func cmdLedger(args []string, stdout, stderr io.Writer) int {
+	fs := newFlagSet("ledger", stderr)
+	root := fs.String("root", ".", "project root")
+	config := fs.String("config", "parity.yaml", "manifest path")
+	asJSON := fs.Bool("json", false, "print JSON")
+	if code, ok := parse(fs, args, stdout); !ok {
+		return code
+	}
+	m, _, err := manifest.Load(*root, *config)
+	if err != nil {
+		fmt.Fprintf(stderr, "parity: %v\n", err)
+		return gate.ExitBroken
+	}
+	units, err := m.Select(nil)
+	if err != nil {
+		fmt.Fprintf(stderr, "parity: %v\n", err)
+		return gate.ExitBroken
+	}
+	entries := ledger.Entries(units)
+	if *asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(entries); err != nil {
+			fmt.Fprintf(stderr, "parity: %v\n", err)
+			return gate.ExitBroken
+		}
+	} else {
+		ledger.Print(stdout, entries)
+	}
+	return gate.ExitPass
 }
 
 type stringList []string
@@ -173,8 +220,8 @@ func cmdCapture(args []string, stdout, stderr io.Writer) int {
 		return gate.ExitBroken
 	}
 	if len(selected) == 0 {
-		fmt.Fprintln(stdout, "no units to capture")
-		return gate.ExitPass
+		fmt.Fprintln(stderr, "no units to capture")
+		return gate.ExitBroken
 	}
 	sum := capture.Run(*root, selected)
 	capture.Print(stdout, sum)
@@ -188,14 +235,63 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 	var units stringList
 	fs.Var(&units, "unit", "unit id to gate (repeatable; default: all)")
 	report := fs.Bool("report", false, "write parity-report.md and mismatches.jsonl")
+	provenance := fs.Bool("require-provenance", false, "require source and target repositories, revisions and paths")
 	refresh := fs.Bool("refresh-evidence", false, "accept changed input fingerprints")
 	offline := fs.Bool("offline", false, "compare against captured baselines instead of running them")
+	noEvidenceWrite := fs.Bool("no-evidence-write", false, "do not modify the baseline evidence cache")
+	full := fs.Bool("full", false, "require all declared units including excluded scopes")
+	feature := fs.String("feature", "", "close the named feature using its complete declared state contract (requires --full)")
+	runtimeContract := fs.String("runtime-contract", "", "verify declared loopback response identities before and after the gate")
+	runEvidenceDir := fs.String("run-evidence", "", "write a new owner-only invocation evidence bundle")
+	testEvidenceDir := fs.String("test-evidence", "", "verify a fresh nonempty test run against the same inputs")
 	if code, ok := parse(fs, args, stdout); !ok {
 		return code
+	}
+	if *noEvidenceWrite && *refresh {
+		fmt.Fprintln(stderr, "parity: --no-evidence-write cannot refresh baseline evidence")
+		return gate.ExitBroken
+	}
+	if *testEvidenceDir != "" && *runEvidenceDir == "" {
+		fmt.Fprintln(stderr, "parity: --test-evidence requires --run-evidence")
+		return gate.ExitBroken
+	}
+	if *full && len(units) != 0 {
+		fmt.Fprintln(stderr, "parity: --full cannot be combined with --unit")
+		return gate.ExitBroken
+	}
+	if *feature != "" && !*full {
+		fmt.Fprintln(stderr, "parity: --feature requires --full")
+		return gate.ExitBroken
+	}
+	if *full && *runtimeContract == "" {
+		fmt.Fprintln(stderr, "parity: --full requires an explicit runtime contract")
+		return gate.ExitBroken
+	}
+	if *full && (*runEvidenceDir == "" || *testEvidenceDir == "") {
+		fmt.Fprintln(stderr, "parity: --full requires --run-evidence and --test-evidence")
+		return gate.ExitBroken
+	}
+
+	var checker *runtimecheck.Checker
+	if *runtimeContract != "" {
+		var err error
+		checker, err = runtimecheck.Load(*runtimeContract)
+		if err != nil {
+			fmt.Fprintln(stderr, "parity: invalid runtime contract:", err)
+			return gate.ExitBroken
+		}
+		if *full && !checker.HasBinding() {
+			fmt.Fprintln(stderr, "parity: --full requires an environment-bound runtime probe")
+			return gate.ExitBroken
+		}
 	}
 	m, _, err := manifest.Load(*root, *config)
 	if err != nil {
 		fmt.Fprintf(stderr, "parity: %v\n", err)
+		return gate.ExitBroken
+	}
+	if *feature != "" && (m.Feature == nil || m.Feature.ID != *feature) {
+		fmt.Fprintln(stderr, "parity: --feature does not match the manifest feature contract")
 		return gate.ExitBroken
 	}
 	selected, err := m.Select(units)
@@ -204,14 +300,80 @@ func cmdGate(args []string, stdout, stderr io.Writer) int {
 		return gate.ExitBroken
 	}
 	if len(selected) == 0 {
-		fmt.Fprintln(stdout, "no units to gate")
-		return gate.ExitPass
+		fmt.Fprintln(stderr, "no units to gate")
+		return gate.ExitBroken
+	}
+	var allUnits []manifest.Unit
+	if *report {
+		allUnits, err = m.Select(nil)
+		if err != nil {
+			fmt.Fprintf(stderr, "parity: %v\n", err)
+			return gate.ExitBroken
+		}
+	}
+	var verify func() error
+	digest := ""
+	if checker != nil {
+		verify = checker.Verify
+		digest = checker.Digest()
+	}
+	var requiredTests []string
+	if *full && m.Feature != nil {
+		requiredTests = m.Feature.RequiredTests
+	}
+	var before runbundle.Snapshot
+	enginePath, pathErr := os.Executable()
+	if *runEvidenceDir != "" {
+		if pathErr != nil {
+			return invalidBundle(stderr, "cannot identify executable")
+		}
+		var snapErr error
+		before, snapErr = runbundle.Take(*root, *config, enginePath, digest, selected)
+		if snapErr != nil {
+			return invalidBundle(stderr, "cannot snapshot declared inputs")
+		}
+		if *testEvidenceDir != "" {
+			if err := verifyTestEvidence(*testEvidenceDir, before, *root, requiredTests); err != nil {
+				return invalidBundle(stderr, "test evidence is missing, failed or stale")
+			}
+		}
+		if err := os.Mkdir(*runEvidenceDir, 0700); err != nil {
+			return invalidBundle(stderr, "run evidence directory must be new")
+		}
 	}
 	sum := gate.Run(*root, selected, gate.Options{
-		RefreshEvidence: *refresh,
-		WriteReport:     *report,
-		Offline:         *offline,
+		Full: *full, VerifyRuntime: verify, RuntimeDigest: digest,
+		RefreshEvidence:   *refresh,
+		WriteReport:       false,
+		RequireProvenance: *provenance || *full,
+		Offline:           *offline,
+		NoEvidenceWrite:   *noEvidenceWrite,
+		AllUnits:          allUnits,
 	})
+	var after runbundle.Snapshot
+	if *runEvidenceDir != "" {
+		var snapErr error
+		after, snapErr = runbundle.Take(*root, *config, enginePath, digest, selected)
+		if snapErr != nil || !sameSnapshot(before, after) {
+			markInvalid(&sum)
+		}
+	}
+	if *report {
+		if err := gate.WriteReport(*root, sum); err != nil {
+			fmt.Fprintln(stderr, "parity: cannot write report")
+			markInvalid(&sum)
+		}
+	}
+	if *runEvidenceDir != "" {
+		if err := saveRunEvidence(*runEvidenceDir, sum, before, after, *full, *testEvidenceDir, *root, requiredTests); err != nil {
+			fmt.Fprintln(stderr, "parity: cannot save run evidence")
+			markInvalid(&sum)
+			if *report {
+				_ = gate.WriteReport(*root, sum)
+			}
+		}
+	}
+
 	gate.Print(stdout, sum)
 	return sum.Exit
 }
